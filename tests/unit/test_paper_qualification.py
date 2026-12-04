@@ -654,15 +654,26 @@ async def test_alpaca_snapshot_accepts_negative_margin_cash() -> None:
     broker._sync_orders.assert_awaited_once()
 
 
-@pytest.mark.parametrize("mismatch", ["pandas", "ml4t-specs"])
-def test_provider_preflight_rejects_real_unlocked_calendar_runtime(tmp_path, monkeypatch, mismatch):
+@pytest.mark.parametrize("mismatch", [None, "pandas", "ml4t-specs", "pandas-market-calendars"])
+def test_provider_preflight_checks_recorded_runtime_against_its_candidate_lock(
+    tmp_path, monkeypatch, mismatch
+):
     import importlib.metadata
     import subprocess
+    import tomllib
 
     root = Path(__file__).resolve().parents[2]
     fixture = root / "tests/fixtures/dependency-qualification/provider-runtime-unlocked.json"
     emitted = json.loads(fixture.read_text())
-    (tmp_path / "uv.lock").write_bytes((root / "uv.lock").read_bytes())
+    lock_bytes = subprocess.check_output(
+        ["git", "show", "32aded14cd140f2b88536a5fcb38a9a726976030:uv.lock"], cwd=root
+    )
+    (tmp_path / "uv.lock").write_bytes(lock_bytes)
+    locked = {
+        package["name"]: package["version"]
+        for package in tomllib.loads(lock_bytes.decode())["package"]
+        if "version" in package
+    }
     for args in [
         ("init", "-b", "main"),
         ("config", "user.name", "Runtime Test"),
@@ -673,13 +684,22 @@ def test_provider_preflight_rejects_real_unlocked_calendar_runtime(tmp_path, mon
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
     original = importlib.metadata.version
-    if mismatch == "pandas":
-        emitted["ml4t-specs"] = original("ml4t-specs")
+
+    def observed_version(name):
+        if name in {mismatch, "ml4t-live"}:
+            return emitted[name]
+        return locked[name] if name in locked else original(name)
+
     monkeypatch.setattr(
         importlib.metadata,
         "version",
-        lambda name: emitted[name] if name in emitted else original(name),
+        observed_version,
     )
+    if mismatch is None:
+        paper_qualification._verify_installed_candidate(
+            {"commit": commit, "version": emitted["ml4t-live"]}, tmp_path
+        )
+        return
     with pytest.raises(PaperQualificationError, match=rf"lock: {mismatch} expected"):
         paper_qualification._verify_installed_candidate(
             {"commit": commit, "version": emitted["ml4t-live"]}, tmp_path
