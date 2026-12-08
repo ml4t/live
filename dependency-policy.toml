@@ -21,7 +21,7 @@ allowed_license_identifiers = [
 [dependencies.ml4t-backtest]
 requirement = "ml4t-backtest>=0.2.0,<0.3"
 minimum = "ml4t-backtest==0.2.0"
-locked = "ml4t-backtest==0.2.0"
+locked = "ml4t-backtest==0.2.2"
 maximum = "ml4t-backtest>=0.2.0,<0.3"
 license = "MIT"
 support = "shared lifecycle version 1 and temporal version 2 contracts"
