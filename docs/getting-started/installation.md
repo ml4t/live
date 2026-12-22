@@ -20,6 +20,44 @@ records the Live 0.2 boundary, expiry and upstream review triggers. Published Li
 uv add ml4t-live
 ```
 
+## Upgrade an existing installation securely
+
+The Live candidate with CCXT 4.5.98 removes `orjson` from its required dependencies. CCXT uses
+`orjson` whenever it is installed, including when an older installation has left it behind.
+Affected versions have known vulnerabilities in JSON encoding and decoding. Use a fresh dedicated
+environment when moving from an older release.
+
+Stop the existing Live process and keep its strategy configuration, risk state and execution
+journal for the new environment. Create the new environment at an unused path:
+
+```bash
+uv venv --python 3.12 .venv-live-next
+uv pip install --python .venv-live-next ml4t-live 'ccxt>=4.5.98'
+uv pip check --python .venv-live-next
+uv pip list --python .venv-live-next
+```
+
+The CCXT minimum ensures the install fails if the updated Live release is unavailable. Check that
+`orjson` is absent from the installed package list. Audit the complete new environment with your
+deployment's dependency security checks before switching to it. Keep the old environment until the
+new installation is verified; follow the [operator guide](../user-guide/operator-guide.md) for
+reconciliation and startup in shadow mode.
+
+If an in-place upgrade is necessary, use these commands only in a dedicated Live environment where
+no other application requires `orjson`. Replace `.venv` with the existing environment path.
+
+```bash
+uv pip install --python .venv --upgrade-package ml4t-live ml4t-live 'ccxt>=4.5.98'
+uv pip uninstall --python .venv orjson
+uv pip check --python .venv
+uv pip list --python .venv
+```
+
+An ordinary upgrade alone can retain `orjson`. Verify its removal, dependency consistency and a
+clean audit of all installed packages before restarting. If another requirement needs `orjson`,
+use the new dedicated environment instead. Both upgrade paths are exercised against installed
+candidate wheels in Live's dependency qualification.
+
 ## Optional Add-Ons
 
 `ml4t-live` installs the stable-supported broker/feed stack used by the package. The DataBento SDK is

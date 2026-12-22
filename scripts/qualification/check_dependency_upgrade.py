@@ -1,4 +1,4 @@
-"""Reject upgrades that retain vulnerable SDK or certificate dependencies."""
+"""Qualify clean-environment and explicitly cleaned in-place upgrades."""
 
 from __future__ import annotations
 
@@ -18,12 +18,59 @@ def run(command: list[str], environment: dict[str, str] | None = None) -> None:
     subprocess.run(command, cwd=REPOSITORY_ROOT, env=environment, check=True)
 
 
-def check_upgrade() -> tuple[dict[str, str], dict[str, list[str]]]:
+def create_environment(path: Path) -> Path:
+    run(["uv", "venv", "--python", "3.12", str(path)])
+    return path / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def audit_installation(
+    python: Path, environment: dict[str, str], label: str
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    versions: dict[str, str] = json.loads(
+        subprocess.check_output(
+            [
+                str(python),
+                "-I",
+                "-c",
+                "import json,importlib.metadata as m; "
+                "print(json.dumps({d.metadata['Name']:d.version for d in m.distributions()}))",
+            ],
+            cwd=python.parent,
+            env=environment,
+            text=True,
+        )
+    )
+    advisories = osv_advisories(
+        [(name, version) for name, version in versions.items() if name != "ml4t-live"]
+    )
+    print(
+        json.dumps(
+            {"environment": label, "versions": versions, "advisories": advisories},
+            indent=2,
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return versions, advisories
+
+
+def qualify_installation(python: Path, environment: dict[str, str], label: str) -> bool:
+    run(["uv", "pip", "check", "--python", str(python)], environment)
+    versions, advisories = audit_installation(python, environment, label)
+    failed = any(advisories.values()) or "orjson" in versions
+    if not failed:
+        run(
+            [str(python), "-I", str(REPOSITORY_ROOT / "scripts/qualification/installed_smoke.py")],
+            {**environment, "ML4T_EXPECTED_VERSION": versions["ml4t-live"]},
+        )
+    print(f"{label}: {'FAIL' if failed else 'PASS'}", flush=True)
+    return not failed
+
+
+def check_upgrade() -> bool:
     with tempfile.TemporaryDirectory(prefix="ml4t-live-upgrade-") as directory:
         root = Path(directory)
-        venv = root / "venv"
-        python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        run(["uv", "venv", "--python", "3.12", str(venv)])
+        python = create_environment(root / "existing")
         run(
             [
                 "uv",
@@ -52,6 +99,10 @@ def check_upgrade() -> tuple[dict[str, str], dict[str, list[str]]]:
             environment,
         )
         wheel = next((root / "dist").glob("*.whl"))
+        clean_python = create_environment(root / "clean")
+        run(["uv", "pip", "install", "--python", str(clean_python), str(wheel)], environment)
+        clean_passed = qualify_installation(clean_python, environment, "clean-environment upgrade")
+
         run(
             [
                 "uv",
@@ -65,32 +116,17 @@ def check_upgrade() -> tuple[dict[str, str], dict[str, list[str]]]:
             ],
             environment,
         )
-        versions: dict[str, str] = json.loads(
-            subprocess.check_output(
-                [
-                    str(python),
-                    "-I",
-                    "-c",
-                    "import json,importlib.metadata as m; "
-                    "print(json.dumps({d.metadata['Name']:d.version for d in m.distributions()}))",
-                ],
-                cwd=root,
-                env=environment,
-                text=True,
-            )
-        )
-        advisories = osv_advisories(
-            [(name, version) for name, version in versions.items() if name != "ml4t-live"]
-        )
-        return versions, advisories
+        versions, _ = audit_installation(python, environment, "in-place before cleanup")
+        # An ordinary installer retains orphan dependencies. Follow the documented cleanup in this
+        # dedicated environment, then check consistency and audit the entire installed environment.
+        if "orjson" in versions:
+            run(["uv", "pip", "uninstall", "--python", str(python), "orjson"], environment)
+        existing_passed = qualify_installation(python, environment, "existing-environment upgrade")
+        return clean_passed and existing_passed
 
 
 def main() -> int:
-    versions, advisories = check_upgrade()
-    print(json.dumps({"versions": versions, "advisories": advisories}, indent=2, sort_keys=True))
-    failed = any(advisories.values())
-    print(f"existing-environment upgrade: {'FAIL' if failed else 'PASS'}")
-    return int(failed)
+    return int(not check_upgrade())
 
 
 if __name__ == "__main__":
