@@ -86,6 +86,21 @@ def scan(lock: dict[str, Any], destination: Path) -> dict[str, list[dict[str, An
     return findings
 
 
+def check_native_coverage(report_path: Path, findings: dict[str, list[dict[str, Any]]]) -> None:
+    """Do not allow an existing OSV finding to escape the shared comparison."""
+    report = json.loads(report_path.read_bytes())
+    for package in report["packages"]:
+        if not package["advisories"]:
+            continue
+        identities = {
+            identity
+            for advisory in findings[package["name"]]
+            for identity in [advisory["id"], *advisory["aliases"]]
+        }
+        if missing := set(package["advisories"]) - identities:
+            raise ValueError(f"Incomplete OSV comparison for {package['name']}: {sorted(missing)}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-sha", required=True)
@@ -100,6 +115,7 @@ def main() -> int:
         baseline = args.output / "base.json"
         candidate_findings = scan(candidate_lock, candidate)
         scan(base_lock, baseline)
+        check_native_coverage(args.output / "lock-audit.json", candidate_findings)
         scopes = scoped_closures(candidate_lock)
         required_findings = {}
         # Independent strict required checks also apply to the complete cross-platform report.
