@@ -56,7 +56,8 @@ tag. Candidate artifact metadata must separately match the explicit candidate ve
 ## Python 3.15 diagnostics during the Live 0.2 wait
 
 The [canonical compatibility decision](https://github.com/ml4t/ecosystem/blob/56d42098ff91c80c3318d4677c6dc2f178706cf7/decisions/0018-live-020-python315-calendar-wait.md)
-limits this wait to Live `>=0.2.0.dev0,<0.3` through 2026-11-26. Candidate metadata must declare
+limits this wait to Live `>=0.2.0.dev0,<0.3`; the pinned shared configuration records the
+current expiry. Candidate metadata must declare
 `>=3.12,<3.15`; the shared validator builds the explicitly requested candidate version and checks
 its actual wheel identity. Python 3.12-3.14 operating-system, artifact, provider and warning gates
 remain required.

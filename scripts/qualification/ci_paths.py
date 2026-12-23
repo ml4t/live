@@ -17,10 +17,13 @@ NATIVE_FILES = {
     "artifact-manifest.toml",
     "src/ml4t/live/engine.py",
     "src/ml4t/live/persistence.py",
+    "src/ml4t/live/safety.py",
     "tests/unit/test_engine_transactions.py",
     "tests/unit/test_secure_persistence.py",
     "tests/unit/test_provider_transport_compatibility.py",
     "tests/unit/test_provider_stage_evidence.py",
+    "tests/unit/test_safe_broker.py",
+    "tests/unit/test_safety_config.py",
 }
 NATIVE_DIRECTORIES = (
     ".github/workflows/",
