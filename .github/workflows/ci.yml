@@ -180,6 +180,7 @@ jobs:
           uv run pytest -q --strict-markers --timeout=60
           tests/unit/test_secure_persistence.py tests/unit/test_engine_transactions.py
           tests/unit/test_provider_transport_compatibility.py tests/unit/test_provider_stage_evidence.py
+          tests/unit/test_provider_contract.py
           tests/unit/test_broker_contract.py tests/unit/test_feed_qualification.py
           tests/unit/test_safe_broker.py tests/unit/test_safety_config.py
           tests/contracts/test_causal_strategy_parity.py

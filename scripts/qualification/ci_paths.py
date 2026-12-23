@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Any
 
 NATIVE_FILES = {
+    ".github/workflows/ci.yml",
+    ".github/workflows/ecosystem.yml",
+    ".github/workflows/stable-qualification.yml",
+    ".github/workflows/release.yml",
     "pyproject.toml",
     "uv.lock",
     "build-constraints.txt",
@@ -18,16 +22,21 @@ NATIVE_FILES = {
     "src/ml4t/live/engine.py",
     "src/ml4t/live/persistence.py",
     "src/ml4t/live/safety.py",
+    "scripts/qualification/provider_contract.py",
+    "scripts/qualification/provider_stage_evidence.py",
+    "scripts/qualification/qualify_artifacts.py",
     "tests/unit/test_engine_transactions.py",
     "tests/unit/test_secure_persistence.py",
     "tests/unit/test_provider_transport_compatibility.py",
     "tests/unit/test_provider_stage_evidence.py",
     "tests/unit/test_safe_broker.py",
     "tests/unit/test_safety_config.py",
+    "tests/unit/test_broker_contract.py",
+    "tests/unit/test_feed_qualification.py",
+    "tests/unit/test_provider_contract.py",
+    "tests/contracts/test_causal_strategy_parity.py",
 }
 NATIVE_DIRECTORIES = (
-    ".github/workflows/",
-    "scripts/qualification/",
     "src/ml4t/live/brokers/",
     "src/ml4t/live/feeds/",
 )

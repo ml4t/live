@@ -37,6 +37,17 @@ def commit(root: Path) -> str:
         ("docs/old.md", "src/ml4t/live/engine.py", True),
         ("tests/unit/test_signal.py", "tests/unit/test_engine_transactions.py", True),
         ("src/ml4t/live/strategy.py", "src/ml4t/live/strategy_v2.py", False),
+        (
+            "scripts/qualification/check_documentation_links.py",
+            "scripts/qualification/check_links.py",
+            False,
+        ),
+        (".github/workflows/docs.yml", ".github/workflows/docs_v2.yml", False),
+        (
+            "scripts/qualification/provider_contract.py",
+            "scripts/qualification/provider_metadata.py",
+            True,
+        ),
         ("uv.lock", "old-lock.txt", True),
     ],
 )
