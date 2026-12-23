@@ -439,12 +439,16 @@ def install_profile(artifact: Path, python_version: str, expected_version: str, 
 
 
 def qualify_install_profiles(
-    artifacts: Sequence[Path], expected_version: str, profiles_root: Path
+    artifacts: Sequence[Path],
+    expected_version: str,
+    profiles_root: Path,
+    *,
+    python_versions: Sequence[str] = SUPPORTED_PYTHONS,
 ) -> list[ProfileResult]:
     results: list[ProfileResult] = []
     for artifact in artifacts:
         artifact_type = "wheel" if artifact.suffix == ".whl" else "sdist"
-        for python_version in SUPPORTED_PYTHONS:
+        for python_version in python_versions:
             profile_root = profiles_root / f"{artifact_type}-py{python_version.replace('.', '')}"
             profile_root.mkdir(parents=True)
             print(f"installed profile: {artifact_type} on Python {python_version}", flush=True)
@@ -464,7 +468,12 @@ def main() -> int:
     parser.add_argument("--artifacts-dir", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--evidence-root", type=Path)
+    parser.add_argument(
+        "--ci", action="store_true", help="Check the existing CI build at supported boundaries"
+    )
     args = parser.parse_args()
+    if args.ci and args.artifacts_dir is None:
+        parser.error("--ci requires the existing --artifacts-dir build")
 
     status = _repository_status()
     if status and not args.allow_dirty:
@@ -476,16 +485,21 @@ def main() -> int:
         root = Path(temporary)
         if args.artifacts_dir:
             first = distribution_pair(args.artifacts_dir.resolve())
-            second = build_distributions(root / "reproduction", epoch)
         else:
             first = build_distributions(root / "build-one", epoch)
-            second = build_distributions(root / "build-two", epoch)
-        assert_reproducible(first, second)
+        if not args.ci:
+            second = build_distributions(root / "reproduction", epoch)
+            assert_reproducible(first, second)
         wheel, sdist = first
         validate_manifests(wheel, sdist)
         version = validate_artifact_metadata(wheel, sdist)
 
-        profiles = qualify_install_profiles((wheel, sdist), version, root / "profiles")
+        python_versions = (
+            (SUPPORTED_PYTHONS[0], SUPPORTED_PYTHONS[-1]) if args.ci else SUPPORTED_PYTHONS
+        )
+        profiles = qualify_install_profiles(
+            (wheel, sdist), version, root / "profiles", python_versions=python_versions
+        )
         secret_result = scan_release(REPOSITORY_ROOT, (wheel, sdist), args.evidence_root)
 
         failures = [profile for profile in profiles if not profile.passed]
@@ -502,7 +516,8 @@ def main() -> int:
             "commit": commit,
             "dirty_candidate": bool(status),
             "version": version,
-            "reproducible": True,
+            "reproducible": None if args.ci else True,
+            "qualification_profile": "ci" if args.ci else "release",
             "artifacts": {
                 "wheel": {"filename": wheel.name, "sha256": _sha256(wheel)},
                 "sdist": {"filename": sdist.name, "sha256": _sha256(sdist)},

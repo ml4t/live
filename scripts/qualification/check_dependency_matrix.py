@@ -149,31 +149,35 @@ def profile_environment(
     return snapshot, failures
 
 
-def check_matrix(output: Path | None = None) -> tuple[dict[str, Any], list[str]]:
+def check_matrix(
+    output: Path | None = None, *, wheel: Path | None = None
+) -> tuple[dict[str, Any], list[str]]:
     policy = tomllib.loads(POLICY_FILE.read_text())
     lock = tomllib.loads(LOCK_FILE.read_text())
     failures = []
     snapshots = {}
     with tempfile.TemporaryDirectory(prefix="ml4t-live-dependency-matrix-") as temporary:
         root = Path(temporary)
-        distribution = root / "dist"
-        build = run(
-            [
-                "uv",
-                "build",
-                "--wheel",
-                "--out-dir",
-                str(distribution),
-                "--build-constraints",
-                str(BUILD_CONSTRAINTS),
-            ]
-        )
-        if build.returncode:
-            failures.append(
-                f"candidate build failed: {build.stderr.strip() or build.stdout.strip()}"
+        if wheel is None:
+            distribution = root / "dist"
+            build = run(
+                [
+                    "uv",
+                    "build",
+                    "--wheel",
+                    "--out-dir",
+                    str(distribution),
+                    "--build-constraints",
+                    str(BUILD_CONSTRAINTS),
+                ]
             )
-        else:
-            wheel = next(distribution.glob("*.whl"))
+            if build.returncode:
+                failures.append(
+                    f"candidate build failed: {build.stderr.strip() or build.stdout.strip()}"
+                )
+            else:
+                wheel = next(distribution.glob("*.whl"))
+        if wheel is not None:
             for profile in ("minimum", "locked", "maximum"):
                 requirements = profile_requirements(policy, lock, profile)
                 snapshot, profile_failures = profile_environment(profile, root, wheel, requirements)
@@ -209,8 +213,9 @@ def check_matrix(output: Path | None = None) -> tuple[dict[str, Any], list[str]]
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--wheel", type=Path)
     args = parser.parse_args()
-    report, failures = check_matrix(args.output)
+    report, failures = check_matrix(args.output, wheel=args.wheel)
     for profile, record in report["profiles"].items():
         print(f"{profile}: {record['versions']}")
     print(f"portable-api-identical: {report['portable_api_identical']}")

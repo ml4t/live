@@ -96,6 +96,13 @@ def test_consistent_stable_release_identity_passes(tmp_path: Path) -> None:
     assert identity_failures(**release_fixture(tmp_path)) == []
 
 
+def test_ci_artifact_check_cannot_substitute_for_release_reproducibility(tmp_path: Path) -> None:
+    fixture = release_fixture(tmp_path)
+    fixture["artifact_report"]["qualification_profile"] = "ci"
+    fixture["artifact_report"]["reproducible"] = None
+    assert any("artifact qualification" in failure for failure in identity_failures(**fixture))
+
+
 def test_release_manifest_records_version_commit_names_and_digests(tmp_path: Path) -> None:
     fixture = release_fixture(tmp_path)
     manifest = release_manifest("1.2.3", COMMIT, fixture["artifact_report"]["artifacts"])

@@ -1,9 +1,8 @@
 name: Ecosystem qualification
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  schedule:
+    - cron: "29 4 * * 5"
   workflow_dispatch:
 
 permissions:
@@ -19,6 +18,7 @@ jobs:
       contents: read
     uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@4a766b8bae9d6c49dd2ca885bab33a6a7669b3b4 # 2026-12-02 Python 3.15 deferral through 2026-12-31
     with:
+      profile: weekly
       import-package: ml4t.live
       fetch-depth: 0
       prerelease-exception: python-315-live-calendar-020

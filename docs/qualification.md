@@ -22,8 +22,22 @@ The gate must leave the worktree unchanged. It checks source quality, Python 3.1
 dependency policy, deterministic integration, bounded stress and controlled faults, sustained
 performance, public claims, strict documentation, reproducible artifacts, installed wheel and
 source-distribution profiles, external typing, secret scanning, and metadata. The ecosystem
-qualification workflow separately checks the supported operating systems. The scoped Live 0.2
-Python 3.15 wait and diagnostic obligations are described below.
+qualification workflow separately checks the supported operating systems for a release. The scoped
+Live 0.2 Python 3.15 wait and diagnostic obligations are described below.
+
+Ordinary pull-request and main-push CI uses the actual Git change to select checks. Prose-only
+changes validate strict rendered documentation, public claims, links and the pinned book references.
+Code changes exercise Linux Python 3.12 and 3.14. Source quality, coverage, dependency and security
+audits, stress, performance and documentation qualification run once. A fixed wheel and source
+distribution are checked at the supported Python boundaries; compatibility and upgrade checks use
+that same wheel. Platform-sensitive changes also run targeted native Windows and macOS contracts.
+The `CI decision` check requires every selected job to succeed and verifies that only the
+unselected jobs are skipped.
+
+The weekly ecosystem profile runs each Friday at 04:29 UTC, covering all supported Python versions
+on Linux and one supported version on Windows and macOS. The full release workflow retains the
+complete native release gate, reproducible artifacts, full installed profiles and full ecosystem OS
+qualification. An ordinary CI artifact report cannot substitute for release reproducibility evidence.
 
 The performance stage runs three 360,000-event dispatcher repetitions representing one hour at 100
 events per second across 32 symbols. Each run must preserve event and canonical-intent checksums,

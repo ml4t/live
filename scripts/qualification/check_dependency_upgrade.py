@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -67,7 +68,7 @@ def qualify_installation(python: Path, environment: dict[str, str], label: str) 
     return not failed
 
 
-def check_upgrade() -> bool:
+def check_upgrade(wheel: Path | None = None) -> bool:
     with tempfile.TemporaryDirectory(prefix="ml4t-live-upgrade-") as directory:
         root = Path(directory)
         python = create_environment(root / "existing")
@@ -86,19 +87,20 @@ def check_upgrade() -> bool:
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
         environment.pop("SETUPTOOLS_SCM_PRETEND_VERSION", None)
-        run(
-            [
-                "uv",
-                "build",
-                "--wheel",
-                "--out-dir",
-                str(root / "dist"),
-                "--build-constraints",
-                "build-constraints.txt",
-            ],
-            environment,
-        )
-        wheel = next((root / "dist").glob("*.whl"))
+        if wheel is None:
+            run(
+                [
+                    "uv",
+                    "build",
+                    "--wheel",
+                    "--out-dir",
+                    str(root / "dist"),
+                    "--build-constraints",
+                    "build-constraints.txt",
+                ],
+                environment,
+            )
+            wheel = next((root / "dist").glob("*.whl"))
         clean_python = create_environment(root / "clean")
         run(["uv", "pip", "install", "--python", str(clean_python), str(wheel)], environment)
         clean_passed = qualify_installation(clean_python, environment, "clean-environment upgrade")
@@ -126,7 +128,10 @@ def check_upgrade() -> bool:
 
 
 def main() -> int:
-    return int(not check_upgrade())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wheel", type=Path)
+    args = parser.parse_args()
+    return int(not check_upgrade(args.wheel))
 
 
 if __name__ == "__main__":
