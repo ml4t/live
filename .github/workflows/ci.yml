@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
-          ref: 6a956c999a4e332f0d258cb474ffa841d74cd33e
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
           path: .ecosystem
           persist-credentials: false
       - id: classify
@@ -203,7 +203,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
-          ref: 6a956c999a4e332f0d258cb474ffa841d74cd33e
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
           path: .ecosystem
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -225,7 +225,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
-          ref: 6a956c999a4e332f0d258cb474ffa841d74cd33e
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
           path: .ecosystem
           persist-credentials: false
       - name: Require exactly the selected CI jobs
