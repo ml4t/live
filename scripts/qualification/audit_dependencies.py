@@ -343,7 +343,11 @@ def package_policy_failures(
 
 
 def audit(
-    project: dict[str, Any], lock: dict[str, Any], policy: dict[str, Any]
+    project: dict[str, Any],
+    lock: dict[str, Any],
+    policy: dict[str, Any],
+    *,
+    contributor_audit: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     packages = package_index(lock)
     scopes = scoped_closures(lock)
@@ -413,8 +417,10 @@ def audit(
                 (file.get("size", 0) for file in release_files), default=None
             )
 
+        required = name in scopes["runtime"] or name in scopes["build"]
+        blocking_advisories = package_advisories if required or not contributor_audit else []
         failures.extend(
-            package_policy_failures(name, license_ids, package_advisories, allowed_licenses)
+            package_policy_failures(name, license_ids, blocking_advisories, allowed_licenses)
         )
         records.append(
             {
@@ -442,6 +448,7 @@ def audit(
         "sources": [PYPI_PROJECT, OSV_BATCH],
         "policy": {
             "vulnerabilities": policy["vulnerability_policy"],
+            "mode": "contributor" if contributor_audit else "strict",
             "evidence_max_age_days": policy["evidence_max_age_days"],
             "abandonment_threshold_days": policy["abandonment_threshold_days"],
         },
@@ -468,11 +475,12 @@ def audit(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--contributor-audit", action="store_true")
     args = parser.parse_args()
     project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())
     lock = tomllib.loads((REPOSITORY_ROOT / "uv.lock").read_text())
     policy = tomllib.loads((REPOSITORY_ROOT / "dependency-policy.toml").read_text())
-    report, failures = audit(project, lock, policy)
+    report, failures = audit(project, lock, policy, contributor_audit=args.contributor_audit)
     rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:
         args.output.write_text(rendered)

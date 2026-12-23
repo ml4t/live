@@ -25,6 +25,15 @@ source-distribution profiles, external typing, secret scanning, and metadata. Th
 qualification workflow separately checks the supported operating systems. The scoped Live 0.2
 Python 3.15 wait and diagnostic obligations are described below.
 
+Ordinary pull-request and branch-push qualification retains strict runtime and required-build
+audits. It also scans all registry packages in the cross-platform lock with strict, unfiltered
+OSV pip-audit and compares the result with the trusted PR base or push predecessor using the
+[shared evaluator](https://github.com/ml4t/ecosystem/blob/6a956c999a4e332f0d258cb474ffa841d74cd33e/scripts/dependency_audit.py).
+Existing optional findings remain visible; new findings and changed vulnerable versions block.
+The workflow retains the complete dependency inventory, both scanner reports and the decision.
+Manual and release qualification retain the strict full-closure audit, including development
+and optional dependencies.
+
 The performance stage runs three 360,000-event dispatcher repetitions representing one hour at 100
 events per second across 32 symbols. Each run must preserve event and canonical-intent checksums,
 keep post-warmup RSS growth below 25 MiB, keep no-op dispatch p99 below 10 ms, and shut down within

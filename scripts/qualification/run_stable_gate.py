@@ -66,7 +66,9 @@ class StageResult:
     returncode: int
 
 
-def qualification_stages(temporary_directory: Path, repetitions: int = 5) -> list[Stage]:
+def qualification_stages(
+    temporary_directory: Path, repetitions: int = 5, *, contributor_audit: bool = False
+) -> list[Stage]:
     coverage_file = temporary_directory / "coverage"
     coverage_json = temporary_directory / "coverage.json"
     distribution_directory = temporary_directory / "dist"
@@ -86,7 +88,21 @@ def qualification_stages(temporary_directory: Path, repetitions: int = 5) -> lis
         ),
         Stage(
             "dependency-audit",
-            ("uv", "run", "python", "scripts/qualification/audit_dependencies.py"),
+            (
+                "uv",
+                "run",
+                "python",
+                "scripts/qualification/audit_dependencies.py",
+                *(
+                    (
+                        "--contributor-audit",
+                        "--output",
+                        str(temporary_directory / "lock-audit.json"),
+                    )
+                    if contributor_audit
+                    else ()
+                ),
+            ),
         ),
         Stage(
             "dependency-compatibility",
@@ -362,15 +378,18 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--group", action="append", choices=sorted(STAGE_GROUPS))
     parser.add_argument("--evidence-directory", type=Path)
+    parser.add_argument("--contributor-audit", action="store_true")
     args = parser.parse_args()
     if args.evidence_directory is not None:
         args.evidence_directory.mkdir(parents=True, exist_ok=True)
-        stages = qualification_stages(args.evidence_directory)
+        stages = qualification_stages(
+            args.evidence_directory, contributor_audit=args.contributor_audit
+        )
         if args.group:
             stages = select_stage_groups(stages, args.group)
         return execute_stages(stages)
     with tempfile.TemporaryDirectory(prefix="ml4t-live-stable-gate-") as temporary:
-        stages = qualification_stages(Path(temporary))
+        stages = qualification_stages(Path(temporary), contributor_audit=args.contributor_audit)
         if args.group:
             stages = select_stage_groups(stages, args.group)
         return execute_stages(stages)

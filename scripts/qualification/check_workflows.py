@@ -550,8 +550,13 @@ def validate_workflows(root: Path = WORKFLOW_ROOT) -> list[str]:
     if ci_qualification.get("with") != {
         "candidate-sha": "${{ github.event.pull_request.head.sha || github.sha }}",
         "candidate-version": "0.2.0",
+        "contributor-audit": "true",
+        "baseline-sha": "${{ github.event.pull_request.base.sha || github.event.before }}",
     }:
         failures.append("CI does not bind the reusable qualification candidate")
+    reusable_inputs = qualification["on"]["workflow_call"]["inputs"]
+    if reusable_inputs.get("contributor-audit", {}).get("default") != "false":
+        failures.append("release and manual qualification must default to strict dependency audit")
 
     if _triggers(release) != {"workflow_dispatch"}:
         failures.append("release is not explicit manual dispatch")

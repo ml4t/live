@@ -9,6 +9,12 @@ on:
       candidate-version:
         required: true
         type: string
+      contributor-audit:
+        type: boolean
+        default: false
+      baseline-sha:
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       candidate-sha:
@@ -89,7 +95,33 @@ jobs:
           version: ${{ env.UV_VERSION }}
       - run: uv python install 3.12
       - run: uv sync --python 3.12 --all-extras --dev --locked
-      - run: uv run python scripts/qualification/run_stable_gate.py --group dependency
+      - name: Run existing dependency qualification
+        env:
+          CONTRIBUTOR_AUDIT: ${{ inputs.contributor-audit }}
+        run: |
+          args=()
+          if [ "$CONTRIBUTOR_AUDIT" = true ]; then args+=(--contributor-audit); fi
+          uv run python scripts/qualification/run_stable_gate.py --group dependency \
+            --evidence-directory "$RUNNER_TEMP/dependency-evidence" "${args[@]}"
+      - name: Compare complete contributor lock against trusted event baseline
+        if: ${{ !cancelled() && inputs.contributor-audit }}
+        env:
+          BASELINE_SHA: ${{ inputs.baseline-sha }}
+        run: |
+          curl --fail --silent --show-error --location \
+            https://raw.githubusercontent.com/ml4t/ecosystem/6a956c999a4e332f0d258cb474ffa841d74cd33e/scripts/dependency_audit.py \
+            --output "$RUNNER_TEMP/dependency_audit.py"
+          uv run --no-project --python 3.12 --with pip-audit==2.10.1 \
+            python -m scripts.qualification.audit_contributor \
+            --baseline-sha "$BASELINE_SHA" --evaluator "$RUNNER_TEMP/dependency_audit.py" \
+            --output "$RUNNER_TEMP/dependency-evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && inputs.contributor-audit }}
+        with:
+          name: dependency-audit-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/dependency-evidence/
+          if-no-files-found: error
+          retention-days: 30
 
   stress:
     name: Stress and controlled faults
@@ -267,11 +299,15 @@ jobs:
           name: dist-${{ env.CANDIDATE_SHA }}
           path: dist/
       - name: Qualify exact-artifact security and provenance inputs
-        run: >-
-          uv run python scripts/qualification/qualify_security.py
-          --artifacts-dir dist
-          --output-directory security-evidence
+        env:
+          CONTRIBUTOR_AUDIT: ${{ inputs.contributor-audit }}
+        run: |
+          args=()
+          if [ "$CONTRIBUTOR_AUDIT" = true ]; then args+=(--contributor-audit); fi
+          uv run python scripts/qualification/qualify_security.py \
+            --artifacts-dir dist --output-directory security-evidence "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
         with:
           name: security-${{ env.CANDIDATE_SHA }}
           path: security-evidence/

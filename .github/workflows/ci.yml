@@ -22,3 +22,5 @@ jobs:
     with:
       candidate-sha: ${{ github.event.pull_request.head.sha || github.sha }}
       candidate-version: "0.2.0"
+      contributor-audit: true
+      baseline-sha: ${{ github.event.pull_request.base.sha || github.event.before }}

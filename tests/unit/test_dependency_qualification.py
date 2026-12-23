@@ -63,8 +63,10 @@ def test_audit_allows_used_transitive_constraints_but_rejects_unused_packages(
     assert failures == (["runtime dependencies are not used: ['ruff']"] if expected else [])
 
 
-def test_audit_rejects_vulnerable_transitive_development_dependency(
+@pytest.mark.parametrize("contributor_audit", [False, True])
+def test_audit_reports_development_advisories_and_blocks_them_in_strict_mode(
     monkeypatch: pytest.MonkeyPatch,
+    contributor_audit: bool,
 ) -> None:
     audit = cast(Callable[..., tuple[dict[str, Any], list[str]]], AUDIT["audit"])
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
@@ -90,9 +92,13 @@ def test_audit_rejects_vulnerable_transitive_development_dependency(
         },
     )
 
-    _, failures = audit(project, lock, policy)
+    report, failures = audit(project, lock, policy, contributor_audit=contributor_audit)
 
-    assert failures == [f"dependency filelock has advisories: {advisories}"]
+    filelock = next(package for package in report["packages"] if package["name"] == "filelock")
+    assert filelock["advisories"] == advisories
+    assert failures == (
+        [] if contributor_audit else [f"dependency filelock has advisories: {advisories}"]
+    )
 
 
 def test_import_scan_requires_an_explicit_distribution_map(tmp_path: Path) -> None:

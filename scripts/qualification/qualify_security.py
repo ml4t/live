@@ -44,13 +44,17 @@ def combined_failures(reports: dict[str, dict[str, Any]]) -> list[str]:
     return failures
 
 
-def qualify(artifacts_directory: Path, output_directory: Path) -> dict[str, Any]:
+def qualify(
+    artifacts_directory: Path, output_directory: Path, *, contributor_audit: bool = False
+) -> dict[str, Any]:
     """Run all security checks and retain their exact-artifact outputs."""
     output_directory.mkdir(parents=True, exist_ok=True)
     project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text())
     lock = tomllib.loads((REPOSITORY_ROOT / "uv.lock").read_text())
     dependency_policy = tomllib.loads((REPOSITORY_ROOT / "dependency-policy.toml").read_text())
-    dependency_report, dependency_failures = audit(project, lock, dependency_policy)
+    dependency_report, dependency_failures = audit(
+        project, lock, dependency_policy, contributor_audit=contributor_audit
+    )
     dependency_report["passed"] = not dependency_failures
     write_json(output_directory / "dependency-audit.json", dependency_report)
 
@@ -117,6 +121,7 @@ def qualify(artifacts_directory: Path, output_directory: Path) -> dict[str, Any]
         "artifacts": snapshot["artifacts"],
         "controls": {
             "known_advisories": dependency_report["policy"]["vulnerabilities"],
+            "dependency_audit_mode": dependency_report["policy"]["mode"],
             "secret_scan_includes_history": True,
             "actions_pinned": not workflow_failures,
             "least_privilege_checked": not workflow_failures,
@@ -137,8 +142,13 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifacts-dir", type=Path, required=True)
     parser.add_argument("--output-directory", type=Path, required=True)
+    parser.add_argument("--contributor-audit", action="store_true")
     args = parser.parse_args()
-    report = qualify(args.artifacts_dir.resolve(), args.output_directory.resolve())
+    report = qualify(
+        args.artifacts_dir.resolve(),
+        args.output_directory.resolve(),
+        contributor_audit=args.contributor_audit,
+    )
     print(
         f"stable security qualification: {'PASS' if report['passed'] else 'FAIL'} "
         f"({len(report['retained_reports'])} retained reports)"
