@@ -109,7 +109,7 @@ jobs:
           BASELINE_SHA: ${{ inputs.baseline-sha }}
         run: |
           curl --fail --silent --show-error --location \
-            https://raw.githubusercontent.com/ml4t/ecosystem/6a956c999a4e332f0d258cb474ffa841d74cd33e/scripts/dependency_audit.py \
+            https://raw.githubusercontent.com/ml4t/ecosystem/2ce55317ccdb2cd8ff47f679e4c1f8f8007ac24f/scripts/dependency_audit.py \
             --output "$RUNNER_TEMP/dependency_audit.py"
           uv run --no-project --python 3.12 --with pip-audit==2.10.1 \
             python -m scripts.qualification.audit_contributor \
