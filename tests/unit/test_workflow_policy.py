@@ -9,6 +9,7 @@ from scripts.qualification.check_workflows import (
     WORKFLOW_ROOT,
     action_pin_failures,
     load_workflow,
+    ordinary_ci_failures,
     paper_runtime_failures,
     paper_selection_failures,
     paper_soak_failures,
@@ -26,6 +27,25 @@ def test_repository_workflows_satisfy_release_policy() -> None:
 
 def test_every_external_action_is_immutable_and_updateable() -> None:
     assert action_pin_failures(WORKFLOW_ROOT.glob("*.yml")) == []
+
+
+@pytest.mark.parametrize(
+    "defect", ["path-filter", "missing-need", "skipped-decision", "docs-skip", "masked-failure"]
+)
+def test_ci_policy_rejects_workflows_that_can_hide_failed_or_missing_jobs(defect: str) -> None:
+    ci = load_workflow(WORKFLOW_ROOT / "ci.yml")
+    assert ordinary_ci_failures(ci) == []
+    if defect == "path-filter":
+        ci["on"]["pull_request"]["paths-ignore"] = ["docs/**"]
+    elif defect == "missing-need":
+        ci["jobs"]["decision"]["needs"].remove("package")
+    elif defect == "skipped-decision":
+        del ci["jobs"]["decision"]["if"]
+    elif defect == "docs-skip":
+        ci["jobs"]["documentation"]["if"] = "${{ needs.classify.outputs.docs_only == 'false' }}"
+    else:
+        ci["jobs"]["package"]["steps"][-1]["continue-on-error"] = "true"
+    assert ordinary_ci_failures(ci)
 
 
 def test_paper_soak_requires_each_selected_provider_check() -> None:

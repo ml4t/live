@@ -434,6 +434,73 @@ def provider_health_failures(health: dict[str, Any]) -> list[str]:
     return failures
 
 
+def ordinary_ci_failures(ci: dict[str, Any]) -> list[str]:
+    failures = []
+    triggers = ci.get("on", {})
+    if _triggers(ci) != {"push", "pull_request"} or any(
+        key in options for options in triggers.values() for key in ("paths", "paths-ignore")
+    ):
+        failures.append("CI must run on every PR and main push")
+    if (
+        ci.get("env", {}).get("CANDIDATE_SHA")
+        != "${{ github.event.pull_request.head.sha || github.sha }}"
+    ):
+        failures.append("CI does not bind the candidate commit")
+    jobs = ci.get("jobs", {})
+    required_jobs = {
+        "classify",
+        "documentation",
+        "quality",
+        "newest",
+        "package",
+        "native",
+        "exception",
+    }
+    decision = jobs.get("decision", {})
+    if (
+        set(jobs) != required_jobs | {"decision"}
+        or _needs(decision) != required_jobs
+        or decision.get("name") != "CI decision"
+        or decision.get("if") != "${{ always() }}"
+    ):
+        failures.append("CI decision does not unconditionally cover every job")
+    if "ci_policy.py gate" not in _run_text(decision):
+        failures.append("CI decision does not run the shared aggregate validator")
+    classifier = jobs.get("classify", {})
+    if "ci_policy.py classify" not in _run_text(classifier) or "ci_paths.py" not in _run_text(
+        classifier
+    ):
+        failures.append("CI does not classify the actual change and native risk")
+    library_checkout = _action_steps(classifier, "actions/checkout")
+    if not library_checkout or library_checkout[0].get("with", {}).get("fetch-depth") != "0":
+        failures.append("CI classification requires full Git history")
+    docs = jobs.get("documentation", {})
+    if (
+        _needs(docs) != {"classify"}
+        or "if" in docs
+        or docs.get("uses") != "./.github/workflows/docs.yml"
+    ):
+        failures.append("CI must run genuine documentation checks for every classified change")
+    for name in ("quality", "newest", "package", "exception", "native"):
+        job = jobs.get(name, {})
+        condition = "${{ needs.classify.outputs.docs_only == 'false' }}"
+        if name == "native":
+            condition = "${{ needs.classify.outputs.docs_only == 'false' && needs.classify.outputs.native_os == 'true' }}"
+        if _needs(job) != {"classify"} or job.get("if") != condition:
+            failures.append(f"CI {name} does not follow the classified change")
+    if "--group deterministic" not in _run_text(jobs.get("quality", {})):
+        failures.append("CI lacks the authoritative coverage and deterministic gate")
+    if "qualify_security.py --artifacts-dir dist" not in _run_text(jobs.get("package", {})):
+        failures.append("CI lacks the candidate dependency and security audit")
+    if "validate_exception.py" not in _run_text(jobs.get("exception", {})):
+        failures.append("CI lacks actual Linux exception validation")
+    for name, job in jobs.items():
+        failures.extend(_permission_failures(f"CI {name}", job.get("permissions"), set()))
+        if "environment" in job or any("continue-on-error" in item for item in (job, *_steps(job))):
+            failures.append(f"CI {name} may use credentials or conceal failures")
+    return failures
+
+
 def validate_workflows(root: Path = WORKFLOW_ROOT) -> list[str]:
     paths = sorted(root.glob("*.yml"))
     workflows = {path.name: load_workflow(path) for path in paths}
@@ -544,14 +611,13 @@ def validate_workflows(root: Path = WORKFLOW_ROOT) -> list[str]:
         failures.append("pull-request qualification references a secret")
     if any("environment" in job for job in qualification_jobs.values()):
         failures.append("pull-request qualification uses a protected credential environment")
-    ci_qualification = ci.get("jobs", {}).get("qualification", {})
-    if ci_qualification.get("uses") != "./.github/workflows/stable-qualification.yml":
-        failures.append("CI does not call the reusable qualification workflow")
-    if ci_qualification.get("with") != {
-        "candidate-sha": "${{ github.event.pull_request.head.sha || github.sha }}",
-        "candidate-version": "0.2.0",
-    }:
-        failures.append("CI does not bind the reusable qualification candidate")
+    failures.extend(ordinary_ci_failures(ci))
+    ecosystem = workflows["ecosystem.yml"]
+    if (
+        _triggers(ecosystem) != {"schedule", "workflow_dispatch"}
+        or ecosystem["jobs"]["qualification"]["with"].get("profile") != "weekly"
+    ):
+        failures.append("ecosystem qualification must run the weekly/manual profile")
 
     if _triggers(release) != {"workflow_dispatch"}:
         failures.append("release is not explicit manual dispatch")

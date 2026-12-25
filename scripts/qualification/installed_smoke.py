@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -10,6 +12,14 @@ from pathlib import Path
 from ml4t.backtest.types import Order, OrderSide, OrderStatus, OrderType, Position
 
 from ml4t.live import LiveRiskConfig, SafeBroker, __version__
+
+
+def verify_market_data_json() -> None:
+    payload = {"price": "123.45", "trade": {"size": 7}}
+    for name in ("ccxt.base.exchange", "ccxt.async_support.base.ws.client"):
+        transport = importlib.import_module(name)
+        assert transport.json_parser is json, f"{name} selected the optional orjson parser"
+        assert transport.json_parser.loads(transport.json_dumps(payload)) == payload
 
 
 class SmokeBroker:
@@ -109,6 +119,7 @@ async def exercise() -> None:
 
 
 def main() -> None:
+    verify_market_data_json()
     asyncio.run(exercise())
 
 

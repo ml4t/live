@@ -1,10 +1,7 @@
 name: Docs
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
+  workflow_call:
   workflow_dispatch:
 
 permissions: {}
@@ -42,6 +39,8 @@ jobs:
           version: "0.10.9"
       - run: uv python install 3.12
       - run: uv sync --python 3.12 --dev --extra docs --locked
+      - name: Validate public claims
+        run: uv run python scripts/qualification/check_public_claims.py
       - name: Build strict commit-bound documentation
         env:
           ML4T_DOCS_VERSION: ${{ env.CANDIDATE_VERSION }}

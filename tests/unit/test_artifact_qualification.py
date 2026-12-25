@@ -206,8 +206,9 @@ def test_secret_scan_detects_broker_ids_authenticated_urls_and_signed_urls() -> 
     }
 
 
+@pytest.mark.parametrize("python_versions", [None, ("3.12", "3.14")])
 def test_install_matrix_continues_after_profile_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python_versions: tuple[str, ...] | None
 ) -> None:
     wheel = tmp_path / "candidate.whl"
     sdist = tmp_path / "candidate.tar.gz"
@@ -222,10 +223,12 @@ def test_install_matrix_continues_after_profile_failure(
 
     monkeypatch.setattr(qualify_artifacts, "install_profile", fake_install)
 
-    results = qualify_install_profiles((wheel, sdist), "0.1.0", tmp_path / "profiles")
+    args = {} if python_versions is None else {"python_versions": python_versions}
+    results = qualify_install_profiles((wheel, sdist), "0.1.0", tmp_path / "profiles", **args)
 
-    assert len(calls) == 6
-    assert len(results) == 6
+    expected_versions = python_versions or ("3.12", "3.13", "3.14")
+    assert tuple(python for _, python in calls) == expected_versions * 2
+    assert len(results) == 2 * len(expected_versions)
     assert not results[0].passed
     assert all(result.passed for result in results[1:])
 

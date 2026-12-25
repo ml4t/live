@@ -12,13 +12,242 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  SETUPTOOLS_SCM_PRETEND_VERSION: "0.2.0"
+  UV_NO_SOURCES: "1"
+  UV_VERSION: "0.10.9"
+
 jobs:
-  qualification:
-    name: Complete stable qualification
+  classify:
+    name: Classify actual change
+    runs-on: ubuntu-latest
     permissions:
-      actions: read
       contents: read
-    uses: ./.github/workflows/stable-qualification.yml
-    with:
-      candidate-sha: ${{ github.event.pull_request.head.sha || github.sha }}
-      candidate-version: "0.2.0"
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      native_os: ${{ steps.native.outputs.native_os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
+          path: .ecosystem
+          persist-credentials: false
+      - id: classify
+        run: python3 .ecosystem/scripts/ci_policy.py classify
+      - id: native
+        run: python3 scripts/qualification/ci_paths.py
+
+  documentation:
+    name: Documentation and links
+    needs: classify
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docs.yml
+
+  quality:
+    name: Linux Python 3.12 quality, coverage and reliability
+    needs: classify
+    if: ${{ needs.classify.outputs.docs_only == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.CANDIDATE_SHA }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --python 3.12 --all-extras --dev --locked
+      - run: >-
+          uv run python scripts/qualification/run_stable_gate.py
+          --group source --group deterministic --group stress --group performance
+          --evidence-directory "${{ runner.temp }}/live-quality"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: performance-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/live-quality/performance-qualification.json
+          if-no-files-found: error
+          retention-days: 30
+
+  newest:
+    name: Linux Python 3.14 deterministic tests
+    needs: classify
+    if: ${{ needs.classify.outputs.docs_only == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.CANDIDATE_SHA }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --python 3.14 --all-extras --dev --locked
+      - run: uv run pytest -q --strict-markers --timeout=60
+
+  package:
+    name: Candidate artifacts, dependencies and security
+    needs: classify
+    if: ${{ needs.classify.outputs.docs_only == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.CANDIDATE_SHA }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv python install 3.12 3.14
+      - run: uv sync --python 3.12 --all-extras --dev --locked
+      - name: Build the fixed candidate once
+        run: |
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          uv build --build-constraints build-constraints.txt
+      - run: uv run twine check --strict dist/*
+      - name: Verify installed wheel and source distribution at supported boundaries
+        run: >-
+          uv run python scripts/qualification/qualify_artifacts.py --ci
+          --artifacts-dir dist --output "${{ runner.temp }}/artifact-qualification.json"
+      - name: Check actual dependency compatibility and upgrade paths using the same wheel
+        run: |
+          uv run python scripts/qualification/check_dependency_matrix.py --wheel dist/*.whl
+          uv run python -m scripts.qualification.check_dependency_upgrade --wheel dist/*.whl
+      - name: Audit dependencies, security and recovery once against the candidate
+        run: >-
+          uv run python scripts/qualification/qualify_security.py --artifacts-dir dist
+          --output-directory "${{ runner.temp }}/security-evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ env.CANDIDATE_SHA }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-qualification-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/artifact-qualification.json
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: ci-security-${{ env.CANDIDATE_SHA }}
+          path: ${{ runner.temp }}/security-evidence/
+          if-no-files-found: error
+          retention-days: 30
+
+  native:
+    name: Platform-sensitive contracts / ${{ matrix.os }}
+    needs: classify
+    if: ${{ needs.classify.outputs.docs_only == 'false' && needs.classify.outputs.native_os == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.CANDIDATE_SHA }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --python 3.14 --all-extras --dev --locked
+      - run: >-
+          uv run pytest -q --strict-markers --timeout=60
+          tests/unit/test_secure_persistence.py tests/unit/test_engine_transactions.py
+          tests/unit/test_provider_transport_compatibility.py tests/unit/test_provider_stage_evidence.py
+          tests/unit/test_provider_contract.py
+          tests/unit/test_broker_contract.py tests/unit/test_feed_qualification.py
+          tests/unit/test_safe_broker.py tests/unit/test_safety_config.py
+          tests/contracts/test_causal_strategy_parity.py
+
+  exception:
+    name: Linux Python 3.15 exception
+    needs: classify
+    if: ${{ needs.classify.outputs.docs_only == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
+          path: .ecosystem
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: >-
+          uv run --project .ecosystem --python 3.12 python .ecosystem/scripts/validate_exception.py
+          --config .ecosystem/config/libraries.toml --exception-id python-315-live-calendar-020
+          --repository "${{ github.repository }}" --package-root candidate --candidate-version 0.2.0
+
+  decision:
+    name: CI decision
+    if: ${{ always() }}
+    needs: [classify, documentation, quality, newest, package, native, exception]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
+          path: .ecosystem
+          persist-credentials: false
+      - name: Require exactly the selected CI jobs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          NATIVE_OS: ${{ needs.classify.outputs.native_os }}
+        run: |
+          required=(classify documentation)
+          skipped=()
+          case "$NATIVE_OS" in true|false) ;; *) exit 1 ;; esac
+          case "$DOCS_ONLY" in
+            true) skipped+=(quality newest package native exception) ;;
+            false)
+              required+=(quality newest package exception)
+              case "$NATIVE_OS" in
+                true) required+=(native) ;;
+                false) skipped+=(native) ;;
+                *) exit 1 ;;
+              esac ;;
+            *) exit 1 ;;
+          esac
+          args=(--required "${required[@]}")
+          if (( ${#skipped[@]} )); then args+=(--skipped "${skipped[@]}"); fi
+          python3 .ecosystem/scripts/ci_policy.py gate "${args[@]}"

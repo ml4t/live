@@ -83,12 +83,12 @@ license = "BSD-3-Clause"
 support = "active upstream; exact pre-1.0 transport API"
 
 [dependencies.ccxt]
-requirement = "ccxt==4.5.88"
-minimum = "ccxt==4.5.88"
-locked = "ccxt==4.5.88"
-maximum = "ccxt==4.5.88"
+requirement = "ccxt==4.5.98"
+minimum = "ccxt==4.5.98"
+locked = "ccxt==4.5.98"
+maximum = "ccxt==4.5.98"
 license = "MIT"
-support = "exact patched SDK; upgrades must replace vulnerable HTTP dependency pins"
+support = "exact patched SDK; upgrades must remove the obsolete orjson dependency as documented"
 
 [dependencies.databento]
 requirement = "databento==0.87.0"
