@@ -618,10 +618,7 @@ class VirtualPortfolio:
         Returns:
             Total account value
         """
-        market_value = sum(
-            abs(p.quantity) * (p.current_price or p.entry_price) for p in self._positions.values()
-        )
-        return self._cash + market_value
+        return self._cash + sum(p.market_value for p in self._positions.values())
 
     def process_fill(self, order: Order) -> None:
         """Update state based on filled shadow order.

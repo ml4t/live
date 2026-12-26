@@ -211,9 +211,13 @@ async def test_position_callback(ib_broker):
     class MockContract:
         def __init__(self, symbol):
             self.symbol = symbol
+            self.secType = "STK"
+            self.currency = "USD"
+            self.conId = 123
 
     class MockPosition:
         def __init__(self, symbol, quantity, avg_cost):
+            self.account = ib_broker._account
             self.contract = MockContract(symbol)
             self.position = quantity
             self.avgCost = avg_cost

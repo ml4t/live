@@ -397,10 +397,10 @@ def test_account_value_with_short_positions():
     order = create_order("AAPL", OrderSide.SELL, 100, 150.0)
     portfolio.process_fill(order)
 
-    # Cash: 100000 + 15000 = 115000
-    # Position value (use abs for shorts): 100 * 150 = 15000
-    # Total: 115000 + 15000 = 130000
-    assert portfolio.account_value == 130_000.0
+    assert portfolio.cash == 115_000.0
+    assert portfolio.account_value == 100_000.0
+    portfolio.positions["AAPL"].current_price = 160.0
+    assert portfolio.account_value == 99_000.0
 
 
 # === Complex Scenario Tests ===

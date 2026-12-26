@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from ib_async import Stock
 from ml4t.backtest.types import OrderSide, OrderStatus, OrderType
 from ml4t.specs import ExecutionCapability
 
@@ -165,9 +166,11 @@ def _write_wheel(path: Path, version: str = "0.1.0") -> None:
 
 def test_ib_validation_warning_remains_a_tagged_working_order() -> None:
     trade = MagicMock()
+    trade.order.account = "DU1"
     trade.order.orderRef = "ml4tq-12345678-a"
     trade.orderStatus.status = "ValidationError"
     broker = MagicMock()
+    broker._account = "DU1"
     broker.ib.openTrades.return_value = [trade]
 
     matches = _raw_tagged_orders("ib", broker, {"ml4tq-12345678-a"})
@@ -179,7 +182,12 @@ def test_ib_validation_warning_remains_a_tagged_working_order() -> None:
 async def test_ib_working_acknowledgement_waits_for_native_open_order(monkeypatch) -> None:
     from ib_async import OrderState
 
-    broker = IBBroker()
+    broker = IBBroker(account="DU1")
+    monkeypatch.setattr(
+        broker.ib,
+        "qualifyContractsAsync",
+        AsyncMock(return_value=[Stock("AAPL", "SMART", "USD", conId=123)]),
+    )
     broker._connected = True
     broker.ib.client._apiReady = True
     broker.ib.client._reqIdSeq = 1
@@ -212,7 +220,12 @@ async def test_ib_working_acknowledgement_waits_for_native_open_order(monkeypatc
 
 @pytest.mark.asyncio
 async def test_ib_unacknowledged_order_remains_visible_for_cleanup(monkeypatch) -> None:
-    broker = IBBroker()
+    broker = IBBroker(account="DU1")
+    monkeypatch.setattr(
+        broker.ib,
+        "qualifyContractsAsync",
+        AsyncMock(return_value=[Stock("AAPL", "SMART", "USD", conId=123)]),
+    )
     broker._connected = True
     broker.ib.client._apiReady = True
     broker.ib.client._reqIdSeq = 1
@@ -704,3 +717,15 @@ def test_provider_preflight_checks_recorded_runtime_against_its_candidate_lock(
         paper_qualification._verify_installed_candidate(
             {"commit": commit, "version": emitted["ml4t-live"]}, tmp_path
         )
+
+
+@pytest.mark.asyncio
+async def test_ib_raw_comparison_rejects_collapsed_expiries() -> None:
+    from ib_async import Future
+
+    broker = IBBroker(account="DU1")
+    for month, quantity, con_id in [("202703", 1, 4), ("202706", -1, 5)]:
+        contract = Future("ES", month, "CME", currency="USD", conId=con_id)
+        broker.ib.wrapper.position("DU1", contract, quantity, 300000)
+    with pytest.raises(PaperQualificationError, match="contract"):
+        paper_qualification._vendor_snapshot("ib", broker)

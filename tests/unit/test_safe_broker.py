@@ -849,6 +849,18 @@ async def test_shadow_order_ids_stay_unique_when_the_clock_does_not_advance(
     assert second.order_id.startswith("SHADOW-")
 
 
+async def test_shadow_short_proceeds_do_not_increase_equity(mock_broker, config):
+    config.shadow_mode = True
+    config.execution_mode = "shadow"
+    safe = SafeBroker(mock_broker, config)
+    safe._record_market_data(datetime.now(UTC), {"AAPL": {"close": 150.0}}, {})
+    equity = await safe.get_account_value_async()
+    order = await safe.submit_order_async(asset="AAPL", quantity=10, side=OrderSide.SELL)
+    assert order.status == OrderStatus.FILLED
+    assert await safe.get_account_value_async() == equity
+    mock_broker.submit_order_async.assert_not_called()
+
+
 async def test_submit_order_shadow_mode(mock_broker, config):
     """Test submit_order_async in shadow mode."""
     config.shadow_mode = True
