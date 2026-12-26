@@ -379,6 +379,25 @@ async def run_live(
 
 
 @pytest.mark.asyncio
+async def test_largest_remainder_cannot_silently_fall_back_to_keep_cash(tmp_path) -> None:
+    intent = replace(
+        target_intent(position_rule_policy_id=None),
+        targets=(
+            AssetTarget("SPY", TargetMeasure.WEIGHT, 0.1007),
+            AssetTarget("QQQ", TargetMeasure.WEIGHT, 0.1005),
+        ),
+        residual=ResidualPolicy.LARGEST_REMAINDER,
+    )
+    events = market_events()
+    for _, data, _ in events:
+        data["QQQ"] = data["SPY"].copy()
+    backtest = run_backtest(ContractStrategy(StrategyTrace(), intent), events, policy())
+    assert {c["asset"]: c["quantity"] for c in backtest.children} == {"SPY": 101, "QQQ": 100}
+    with pytest.raises(UnsupportedLiveCapabilityError, match="largest_remainder"):
+        await run_live(ContractStrategy(StrategyTrace(), intent), events, policy(), tmp_path)
+
+
+@pytest.mark.asyncio
 async def test_same_strategy_matches_lifecycle_target_rule_and_reconciliation_contract(
     tmp_path,
 ) -> None:

@@ -162,6 +162,13 @@ class LiveStrategyRuntime:
     def position_rule_states(self) -> tuple[PositionRuleState, ...]:
         return tuple(self._rule_states.values())
 
+    @staticmethod
+    def _validate_residual_policy(intent: CanonicalTargetIntent) -> None:
+        if intent.residual is ResidualPolicy.LARGEST_REMAINDER:
+            raise UnsupportedLiveCapabilityError(
+                "Live does not support largest_remainder. Select keep_cash or reject explicitly."
+            )
+
     def register_target_intent(
         self,
         intent: CanonicalTargetIntent,
@@ -175,6 +182,7 @@ class LiveStrategyRuntime:
             )
         if intent.lifecycle_version is not self.lifecycle_version:
             raise LiveIntentError("target lifecycle version does not match LiveEngine")
+        self._validate_residual_policy(intent)
         if intent.effective_phase is not LifecyclePhase.PRE_OPEN:
             raise LiveIntentError("opening target effective_phase must be pre_open")
         if self.policy.opening_auction is ExecutionBehavior.DISABLED:
@@ -345,6 +353,14 @@ class LiveStrategyRuntime:
             evaluation_mode=EvaluationMode.CLIENT,
         )
 
+    def _require_completed_batches(self) -> None:
+        for child in self._children.values():
+            if child.target_intent_id not in self._processed_targets:
+                raise LiveIntentError(
+                    f"Interrupted target {child.target_intent_id!r}: reconcile orders and fills "
+                    "before restarting. Submission may have succeeded."
+                )
+
     async def _process_targets(self, timestamp: datetime, data: dict[str, dict[str, Any]]) -> None:
         pending = [
             intent
@@ -354,6 +370,8 @@ class LiveStrategyRuntime:
         if not pending or not self._temporal.allows_event(timestamp):
             return
         session = self._temporal.session_date(timestamp)
+        if any(intent.effective_session == session for intent in pending):
+            self._require_completed_batches()
         for intent in pending:
             if intent.effective_session > session:
                 continue
@@ -364,6 +382,10 @@ class LiveStrategyRuntime:
                     f"target {intent.intent_id!r} decision and cutoff must precede opening"
                 )
             children = await self._lower(intent, data)
+            if children:
+                # Persist the batch before any order can reach the venue. A missing
+                # completion record leaves the acceptance of these children unknown.
+                self._persist()
             for child in children:
                 try:
                     order = await self._submit_child(child, data[child.asset])
@@ -1009,6 +1031,10 @@ class LiveStrategyRuntime:
             self._children[child.child_intent_id] = child
         self._order_by_child = dict(state.get("order_by_child", {}))
         self._processed_targets = set(state.get("processed_targets", ()))
+        self._require_completed_batches()
+        for intent in self._targets.values():
+            if intent.intent_id not in self._processed_targets:
+                self._validate_residual_policy(intent)
         self._reconciliations = [
             IntentReconciliation.from_mapping(raw) for raw in state.get("reconciliations", ())
         ]
