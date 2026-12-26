@@ -142,6 +142,17 @@ existing unchained journal is not rewritten in place; archive it and configure a
 Do not retry an order after `AcceptedOrderPersistenceError`: the venue or shadow portfolio already
 accepted it, and operator reconciliation must determine its state.
 
+Before sending an external order, `SafeBroker` saves the request and its local submission ID.
+A timeout, cancelled task or invalid reply leaves an `unconfirmed_submission` in the report
+from `await safe_broker.preview_reconciliation_async()`. Further submissions, replacements and
+position closes stop, even after a restart with permissive startup reconciliation. A confirmed
+venue rejection releases the reservation.
+
+Stop the strategy and reconcile the request and any child or provider references against
+the broker's order history, executions and positions. An empty open-order list can also mean
+a complete fill. Keep the journal and state for review. Live cannot automatically clear an
+ambiguous submission from a position snapshot. Do not delete the state file or resend the order.
+
 ## Shadow Mode
 
 Shadow mode is the recommended first deployment step:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -371,6 +372,14 @@ async def test_venue_rejection_does_not_commit_accepted_order_state(tmp_path) ->
     assert safe._state.to_dict() == before
     assert safe._order_timestamps == []
     assert safe._recent_orders == []
+    safe.close_persistence()
+    broker.result_override = None
+    recovered = safe_broker(tmp_path, broker)
+    try:
+        assert (await recovered.submit_order_async("SPY", 1)).status is OrderStatus.PENDING
+        assert len(broker.submit_calls) == 2
+    finally:
+        recovered.close_persistence()
 
 
 @pytest.mark.asyncio
@@ -391,9 +400,15 @@ async def test_adapter_result_mismatch_does_not_commit_accepted_order_state(tmp_
         await safe.submit_order_async("SPY", 1, side=OrderSide.BUY)
 
     assert len(broker.submit_calls) == 1
-    assert safe._state.to_dict() == before
+    after = safe._state.to_dict()
+    pending = after.pop("unconfirmed_submission")
+    assert pending["request"]["side"] == OrderSide.BUY.value
+    assert after == before
     assert safe._order_timestamps == []
     assert safe._recent_orders == []
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        await safe.submit_order_async("MSFT", 1)
+    assert len(broker.submit_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -657,3 +672,83 @@ def test_external_identity_requires_a_broker_assertion(tmp_path) -> None:
 
     with pytest.raises(ExecutionModeError, match="does not implement assert_paper_trading"):
         safe._validate_execution_identity()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_uncertain_acceptance_survives_reconnect(tmp_path, restart, partial):
+    class LostAcknowledgement(RecordingBroker):
+        async def submit_order_async(self, *args, **kwargs):
+            accepted = await super().submit_order_async(*args, **kwargs)
+            if len(self.submit_calls) == 1:
+                if partial:
+                    accepted.filled_quantity = 1
+                    accepted.filled_price = 100
+                else:
+                    self._pending_orders.clear()
+                raise TimeoutError("venue accepted but reply lost")
+            return accepted
+
+    venue = LostAcknowledgement()
+    venue._positions["MSFT"] = Position("MSFT", 10, 200, datetime.now(UTC))
+    broker = safe_broker(tmp_path, venue)
+    await broker.connect()
+    try:
+        with pytest.raises(TimeoutError):
+            await broker.submit_order_async("SPY", 2, child_intent_id="child-1")
+        if restart:
+            broker.close_persistence()
+            broker = safe_broker(tmp_path, venue)
+            await broker.connect()
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            await broker.submit_order_async("SPY", 2, child_intent_id="child-1")
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            await broker.replace_order_async("recording-1", quantity=1)
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            await broker.close_position_async("MSFT")
+        assert venue.close_calls == venue.cancel_calls == []
+        assert len(venue.submit_calls) == 1
+        report = await broker.preview_reconciliation_async()
+        assert not report["clean"]
+        pending = report["unconfirmed_submission"]
+        assert pending["child_intent_id"] == "child-1"
+        assert pending["request"]["quantity"] == 2
+        assert pending["request"]["asset"] == "SPY"
+        events = [
+            json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()
+        ]
+        outbound = [e["payload"] for e in events if e["event"] == "order_submission_intent"]
+        assert [record["submission_id"] for record in outbound] == [pending["submission_id"]]
+        assert [order.filled_quantity for order in venue.pending_orders] == ([1] if partial else [])
+    finally:
+        broker.close_persistence()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"order_id": "  "},
+        {"child_intent_id": "different-child"},
+        {"intent_idempotency_key": "different-intent"},
+        {"filled_quantity": 1, "filled_price": 100},
+    ],
+)
+async def test_unverified_rejection_cannot_release_a_reservation(tmp_path, conflict):
+    venue = RecordingBroker()
+    result = Order("SPY", OrderSide.BUY, 2, order_id="venue-1", status=OrderStatus.REJECTED)
+    for name, value in conflict.items():
+        setattr(result, name, value)
+    venue.result_override = result
+    safe = safe_broker(tmp_path, venue)
+    try:
+        with pytest.raises(BrokerOrderContractError):
+            await safe.submit_order_async(
+                "SPY", 2, child_intent_id="child-1", intent_idempotency_key="intent-1"
+            )
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            await safe.submit_order_async("SPY", 2)
+        assert len(venue.submit_calls) == 1
+    finally:
+        safe.close_persistence()

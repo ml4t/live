@@ -757,7 +757,7 @@ async def test_kill_switch_policy_can_block_rule_reduction_explicitly(tmp_path) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("halt_on_failure", [True, False])
-async def test_venue_failure_policy_halts_or_retries_with_stable_idempotency(
+async def test_unconfirmed_exit_is_never_resent_even_when_runtime_can_continue(
     tmp_path,
     halt_on_failure: bool,
 ) -> None:
@@ -788,11 +788,11 @@ async def test_venue_failure_policy_halts_or_retries_with_stable_idempotency(
     if halt_on_failure:
         with pytest.raises(ReducingRiskExecutionError, match="venue unavailable"):
             await engine.run()
-        assert len(raw.reduction_keys) == 1
     else:
         await engine.run()
-        assert len(raw.reduction_keys) == 2
-        assert len(set(raw.reduction_keys)) == 1
+    assert len(raw.reduction_keys) == 1
+    report = await safe.preview_reconciliation_async()
+    assert report["unconfirmed_submission"]["intent_idempotency_key"] == raw.reduction_keys[0]
     assert raw.positions["SPY"].quantity == 500
 
 

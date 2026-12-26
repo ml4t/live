@@ -29,7 +29,7 @@ from uuid import uuid4
 from ml4t.backtest.types import Order, OrderSide, OrderStatus, OrderType, Position
 from ml4t.specs import ExecutionCapability
 
-from .orders import CanonicalOrderRequest
+from .orders import BrokerOrderContractError, CanonicalOrderRequest
 from .persistence import (
     AcceptedOrderPersistenceError,
     AuditJournalError,
@@ -282,6 +282,7 @@ class RiskState:
     execution_mode: str | None = None
     kill_switch_activated: bool = False  # Was kill switch triggered?
     kill_switch_reason: str = ""  # Why?
+    unconfirmed_submission: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "RiskState":
@@ -309,6 +310,7 @@ class RiskState:
             "execution_mode",
             "kill_switch_activated",
             "kill_switch_reason",
+            "unconfirmed_submission",
         }
         unknown = set(data) - allowed
         if unknown:
@@ -375,6 +377,27 @@ class RiskState:
             raise CorruptStateError("risk state persisted_pending_orders must be a list")
         for order in self.persisted_pending_orders:
             self._validate_pending_order(order)
+        if self.unconfirmed_submission is not None:
+            pending = self.unconfirmed_submission
+            if not isinstance(pending, dict) or not {"submission_id", "request"} <= pending.keys():
+                raise CorruptStateError("unconfirmed submission lacks an identity or request")
+            self._validate_pending_order(pending["request"])
+            for key, value in pending.items():
+                if key == "request":
+                    continue
+                if (
+                    key
+                    not in {
+                        "submission_id",
+                        "child_intent_id",
+                        "intent_idempotency_key",
+                        "order_ref",
+                        "client_order_id",
+                    }
+                    or not isinstance(value, str)
+                    or not value.strip()
+                ):
+                    raise CorruptStateError("unconfirmed submission has an invalid identifier")
         for name in (
             "portable_strategy_state",
             "replacement_gaps",
@@ -461,6 +484,8 @@ class RiskState:
             data["session_start_equity"] = self.session_start_equity
         if self.persisted_positions:
             data["persisted_positions"] = self.persisted_positions
+        if self.unconfirmed_submission is not None:
+            data["unconfirmed_submission"] = self.unconfirmed_submission
         if self.persisted_pending_orders:
             data["persisted_pending_orders"] = self.persisted_pending_orders
         if self.portable_strategy_state:
@@ -1106,8 +1131,11 @@ class SafeBroker:
             raise RiskLimitError("Kill switch policy blocks reducing-risk orders")
         self._require_external_execution_identity()
         self._assert_persistence_ready()
+        self._require_confirmed_submission()
+        submission_id = uuid4().hex
         self.record_event(
             "reducing_risk_intent",
+            submission_id=submission_id,
             asset=request.asset,
             quantity=request.quantity,
             side=request.side.value,
@@ -1139,6 +1167,9 @@ class SafeBroker:
                 )
                 self._virtual_portfolio.process_fill(order)
             else:
+                self._reserve_submission(
+                    submission_id, request, {"intent_idempotency_key": idempotency_key}
+                )
                 if reason == "close_position" and request.quantity == abs(position.quantity):
                     order = await self._broker.close_position_async(request.asset)
                     if order is None:
@@ -1153,7 +1184,7 @@ class SafeBroker:
                         reason=reason,
                         intent_idempotency_key=idempotency_key,
                     )
-                request.validate_result(order)
+                self._confirm_submission(request, order)
         except Exception as error:
             self.record_event(
                 "reducing_risk_failed",
@@ -1169,6 +1200,7 @@ class SafeBroker:
             detail = redact_sensitive(str(error))
             raise RiskLimitError(f"Reducing-risk order failed for {asset}: {detail}") from None
         if order.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}:
+            self._save_state()
             self.record_event(
                 "reducing_risk_rejected",
                 asset=request.asset,
@@ -1218,6 +1250,7 @@ class SafeBroker:
     ) -> Order:
         if self.execution_mode is ExecutionMode.SHADOW:
             raise ExecutionModeError("shadow orders fill immediately and cannot be replaced")
+        self._require_confirmed_submission()
         original = self._pending_order_by_id(order_id)
         if original is None:
             raise RiskLimitError(f"Pending order {order_id} not found")
@@ -1360,6 +1393,7 @@ class SafeBroker:
         stop_price: float | None = None,
         **kwargs: Any,
     ) -> Order:
+        self._require_confirmed_submission()
         replacement_for = kwargs.pop("_replacement_for", None)
         request = CanonicalOrderRequest.from_input(
             asset,
@@ -1419,8 +1453,10 @@ class SafeBroker:
                 self.config.kill_switch_enabled = config_kill_before
             raise
 
+        submission_id = uuid4().hex
         self.record_event(
             "order_submission_intent",
+            submission_id=submission_id,
             asset=request.asset,
             quantity=request.quantity,
             side=request.side.value,
@@ -1473,20 +1509,24 @@ class SafeBroker:
 
             return order
 
-        # === Execute ===
-        logger.info(f"SafeBroker: Submitting {side.value} {quantity} {asset}")
+        # A timeout, cancellation or malformed reply does not establish rejection.
+        self._reserve_submission(submission_id, request, kwargs)
         try:
             order = await self._broker.submit_order_async(
                 asset, quantity, side, order_type, limit_price, stop_price, **kwargs
             )
-            request.validate_result(order)
+            self._confirm_submission(request, order)
         except BaseException:
+            # Roll back provisional risk checks without discarding the outbound identity.
+            state_before.unconfirmed_submission = self._state.unconfirmed_submission
             self._state = state_before
             self.config.kill_switch_enabled = config_kill_before
+            self._save_state()
             raise
         if order.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}:
             self._state = state_before
             self.config.kill_switch_enabled = config_kill_before
+            self._save_state()
             self.record_event(
                 "order_rejected",
                 **self._order_event_payload(order),
@@ -1508,6 +1548,49 @@ class SafeBroker:
             ) from error
 
         return order
+
+    def _require_confirmed_submission(self) -> None:
+        if self._state.unconfirmed_submission is not None:
+            raise ReconciliationMismatchError(
+                "An unconfirmed submission requires broker reconciliation. Do not retry."
+            )
+
+    def _confirm_submission(self, request: CanonicalOrderRequest, order: Order) -> None:
+        request.validate_result(order)
+        pending = self._state.unconfirmed_submission
+        if pending is None:
+            raise BrokerOrderContractError("Missing submission reservation")
+        for name in ("child_intent_id", "intent_idempotency_key"):
+            echoed = getattr(order, name)
+            if echoed is not None and name in pending and echoed != pending[name]:
+                raise BrokerOrderContractError(f"Conflicting broker result for {name}")
+        if order.status in {OrderStatus.REJECTED, OrderStatus.CANCELLED} and order.filled_quantity:
+            raise BrokerOrderContractError("Terminal order with fills requires reconciliation")
+        self._state.unconfirmed_submission = None
+
+    def _reserve_submission(
+        self, submission_id: str, request: CanonicalOrderRequest, options: dict[str, Any]
+    ) -> None:
+        # The order operation lock allows at most one unresolved external call.
+        entry = {
+            "submission_id": submission_id,
+            "request": {
+                "asset": request.asset,
+                "side": request.side.value,
+                "quantity": request.quantity,
+                "order_type": request.order_type.value,
+                "limit_price": request.limit_price,
+                "stop_price": request.stop_price,
+            },
+        }
+        for name in ("child_intent_id", "intent_idempotency_key", "order_ref", "client_order_id"):
+            value = options.get(name)
+            if value is not None:
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"Invalid submission identifier: {name}")
+                entry[name] = value
+        self._state.unconfirmed_submission = entry
+        self._save_state()
 
     def _new_shadow_order_id(self, prefix: str) -> str:
         """Keep shadow identities distinct across clock ticks and process restarts."""
@@ -2482,6 +2565,7 @@ class SafeBroker:
                 missing_pending_orders,
                 unexpected_pending_orders,
                 unresolved_replacement_gaps,
+                self._state.unconfirmed_submission,
             )
         )
         return {
@@ -2498,6 +2582,7 @@ class SafeBroker:
             "unexpected_pending_orders": unexpected_pending_orders,
             "resolved_replacement_gaps": resolved_replacement_gaps,
             "unresolved_replacement_gaps": unresolved_replacement_gaps,
+            "unconfirmed_submission": deepcopy(self._state.unconfirmed_submission),
         }
 
     def _log_reconciliation_report(self, report: dict[str, Any]) -> None:
@@ -2517,6 +2602,8 @@ class SafeBroker:
             issues.append(f"missing_pending_orders={len(report['missing_pending_orders'])}")
         if report["unexpected_pending_orders"]:
             issues.append(f"unexpected_pending_orders={len(report['unexpected_pending_orders'])}")
+        if report.get("unconfirmed_submission"):
+            issues.append("unconfirmed_submission")
         if report["unresolved_replacement_gaps"]:
             issues.append(
                 f"unresolved_replacement_gaps={len(report['unresolved_replacement_gaps'])}"

@@ -4,6 +4,20 @@ Use this guide when a prerelease strategy relies on historical initialization, i
 callbacks, or implicit opening execution. Complete the migration in backtest before connecting a
 live broker.
 
+## Check outstanding orders before restarting
+
+An exception after submission can mean that the broker accepted a trade whose reply
+never arrived. Retrying a stop in that case can close the same position twice.
+The safety change takes effect immediately. With `halt_on_reducing_risk_failure=False`,
+the runtime may keep processing events, but it cannot resend an uncertain exit.
+An explicit, validated rejection still permits a fresh attempt.
+
+Older state files remain readable. The optional `RiskState.unconfirmed_submission`
+field is present in saved state only while a request is unresolved. Older versions
+cannot read this field safely. Before rollback, stop the strategy and follow the
+[reconciliation procedure](risk.md#migration-and-recovery). Preserve the original
+files, including the journal. Never roll back to an earlier snapshot to retry.
+
 ## Adopt the current calendar cohort
 
 The current source requires Backtest `>=0.2.0,<0.3` and Specs `>=0.2.1,<0.3`.

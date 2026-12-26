@@ -156,7 +156,11 @@ class CanonicalOrderRequest:
             or order.stop_price != self.stop_price
         ):
             raise BrokerOrderContractError("broker result differs from the canonical order request")
-        if not order.order_id or not isinstance(order.status, OrderStatus):
+        if (
+            not isinstance(order.order_id, str)
+            or not order.order_id.strip()
+            or not isinstance(order.status, OrderStatus)
+        ):
             raise BrokerOrderContractError("broker result has no identifier or valid status")
         if order.status is OrderStatus.PENDING and (
             not isinstance(order.created_at, datetime) or order.created_at.utcoffset() is None

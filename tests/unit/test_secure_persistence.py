@@ -394,7 +394,7 @@ async def test_explicit_best_effort_journal_policy_is_observable(tmp_path):
     assert broker.submit_calls == 1
     assert safe.persistence_status == {
         "state_schema_version": 1,
-        "state_generation": 1,
+        "state_generation": 2,
         "state_error": None,
         "journal_required": False,
         "journal_error": "AuditJournalError",
@@ -410,13 +410,33 @@ async def test_explicit_best_effort_journal_policy_is_observable(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_failed_reservation_does_not_reach_the_venue(tmp_path, monkeypatch):
+    broker = PersistenceBroker()
+    safe = SafeBroker(broker, config(tmp_path))
+    safe.record_market_snapshot("SPY", 100.0)
+
+    def fail(*args, **kwargs):
+        raise PersistenceSafetyError("cannot persist intent")
+
+    monkeypatch.setattr(safe._state_store, "save", fail)
+    with pytest.raises(PersistenceSafetyError, match="persist intent"):
+        await safe.submit_order_async("SPY", 1)
+    assert broker.submit_calls == 0
+    safe.close_persistence()
+
+
+@pytest.mark.asyncio
 async def test_accepted_order_state_failure_is_explicit_and_sticky(tmp_path, monkeypatch):
     broker = PersistenceBroker()
     safe = SafeBroker(broker, config(tmp_path))
     safe.record_market_snapshot("SPY", 100.0)
 
+    save = safe._state_store.save
+
     def fail_after_intent(*args, **kwargs):
-        raise PersistenceSafetyError("injected state failure")
+        if broker.submit_calls:
+            raise PersistenceSafetyError("injected state failure")
+        return save(*args, **kwargs)
 
     monkeypatch.setattr(safe._state_store, "save", fail_after_intent)
     with pytest.raises(AcceptedOrderPersistenceError, match="do not retry"):
