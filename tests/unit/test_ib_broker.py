@@ -93,7 +93,7 @@ class TestIBBrokerSetup:
         """Test successful connection to IB."""
         mock_ib = MagicMock()
         mock_ib_class.return_value = mock_ib
-        mock_ib.managedAccounts = MagicMock(return_value=["DU12345", "DU67890"])
+        mock_ib.managedAccounts = MagicMock(return_value=["DU12345"])
         mock_ib.connectAsync = AsyncMock()
         mock_ib.reqPositionsAsync = AsyncMock(return_value=[])
         mock_ib.orderStatusEvent = MagicMock()
@@ -106,7 +106,7 @@ class TestIBBrokerSetup:
         await broker.connect()
 
         assert broker._connected
-        assert broker._account == "DU12345"  # First account
+        assert broker._account == "DU12345"
         mock_ib.connectAsync.assert_called_once_with(
             host="127.0.0.1",
             port=7497,
@@ -114,6 +114,20 @@ class TestIBBrokerSetup:
             account="",
             timeout=15,
         )
+
+    @pytest.mark.asyncio
+    @patch("ml4t.live.brokers.ib.IB")
+    async def test_multiple_accounts_require_explicit_selection_before_sync(self, mock_ib_class):
+        vendor = mock_ib_class.return_value
+        vendor.connectAsync = AsyncMock()
+        vendor.managedAccounts.return_value = ["DU12345", "DU67890"]
+        vendor.reqPositionsAsync = AsyncMock(return_value=[])
+        vendor.openTrades.return_value = []
+        broker = IBBroker()
+        with pytest.raises(RuntimeError, match="explicit"):
+            await broker.connect()
+        vendor.reqPositionsAsync.assert_not_awaited()
+        assert not broker.is_connected
 
     @pytest.mark.asyncio
     @patch("ml4t.live.brokers.ib.IB")

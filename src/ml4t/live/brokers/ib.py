@@ -106,7 +106,7 @@ class IBBroker:
             host: IB Gateway/TWS host (default: '127.0.0.1')
             port: IB Gateway/TWS port (default: 7497 for paper)
             client_id: Unique client ID (default: 1)
-            account: IB account ID (default: use first account)
+            account: IB account ID, required when more than one account is managed
             market_data_type: IB market-data type to request after connect.
                 ``None`` (default) leaves TWS at its configured default -
                 use this when the account has live Level 1 subscriptions.
@@ -199,9 +199,15 @@ class IBBroker:
 
         try:
             accounts = self.ib.managedAccounts()
-            if not isinstance(accounts, list) or not accounts:
+            if (
+                not isinstance(accounts, list)
+                or not accounts
+                or any(not isinstance(account, str) or not account.strip() for account in accounts)
+            ):
                 raise RuntimeError("IB returned no managed account identity")
             if self._account is None:
+                if len(accounts) != 1:
+                    raise RuntimeError("Multiple managed IB accounts require explicit selection")
                 self._account = accounts[0]
             elif self._account not in accounts:
                 raise RuntimeError("Configured IB account is not managed")
