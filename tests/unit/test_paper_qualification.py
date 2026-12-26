@@ -190,6 +190,7 @@ async def test_ib_working_acknowledgement_waits_for_native_open_order(monkeypatc
     )
     broker._connected = True
     broker.ib.client._apiReady = True
+    broker.ib.wrapper.clientId = 1
     broker.ib.client._reqIdSeq = 1
     monkeypatch.setattr(broker.ib.client, "placeOrder", MagicMock())
     tag = "ml4tq-12345678-a"
@@ -228,6 +229,7 @@ async def test_ib_unacknowledged_order_remains_visible_for_cleanup(monkeypatch) 
     )
     broker._connected = True
     broker.ib.client._apiReady = True
+    broker.ib.wrapper.clientId = 1
     broker.ib.client._reqIdSeq = 1
     monkeypatch.setattr(broker.ib.client, "placeOrder", MagicMock())
     tag = "ml4tq-12345678-a"
@@ -729,3 +731,31 @@ async def test_ib_raw_comparison_rejects_collapsed_expiries() -> None:
         broker.ib.wrapper.position("DU1", contract, quantity, 300000)
     with pytest.raises(PaperQualificationError, match="contract"):
         paper_qualification._vendor_snapshot("ib", broker)
+
+
+@pytest.mark.asyncio
+async def test_ib_qualification_cannot_link_foreign_client_tag_by_order_number():
+    from ib_async import MarketOrder, OrderState
+
+    broker = IBBroker(account="DU1")
+    for client in (1, 2):
+        broker.ib.wrapper.openOrder(
+            27,
+            Stock("AAPL", "SMART", "USD", conId=123),
+            MarketOrder(
+                "BUY",
+                1,
+                account="DU1",
+                orderId=27,
+                clientId=client,
+                permId=100 + client,
+                orderRef=f"tag-{client}",
+            ),
+            OrderState(status="Submitted"),
+        )
+        if client == 1:
+            await broker._sync_orders()
+    (pending,) = await broker.get_pending_orders_async()
+    assert paper_qualification._adapter_id_for_tag("ib", broker, "tag-1") == pending.order_id
+    with pytest.raises(PaperQualificationError, match="absent"):
+        paper_qualification._adapter_id_for_tag("ib", broker, "tag-2")

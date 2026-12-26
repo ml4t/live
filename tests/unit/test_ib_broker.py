@@ -1,7 +1,6 @@
 """Unit tests for IBBroker connection and setup (TASK-011, TASK-013, TASK-014)."""
 
 import logging
-import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,6 +9,17 @@ from ib_async import Stock
 from ml4t.backtest.types import Order, OrderSide, OrderStatus, OrderType, Position
 
 from ml4t.live.brokers.ib import IBBroker
+
+
+def ib_trade(number):
+    trade = MagicMock()
+    trade.order.orderId = number
+    trade.order.clientId = 1
+    trade.order.permId = 0
+    trade.orderStatus.permId = 0
+    trade.orderStatus.filled = 0
+    trade.orderStatus.avgFillPrice = 0
+    return trade
 
 
 def qualified_stock(contract):
@@ -470,8 +480,7 @@ class TestOrderSubmission:
         mock_ib.isConnected = MagicMock(return_value=True)
 
         # Mock trade object
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 123
+        mock_trade = ib_trade(123)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -494,8 +503,8 @@ class TestOrderSubmission:
         # Verify order was tracked
         assert len(broker._pending_orders) == 1
         assert "ML4T-1" in broker._pending_orders
-        assert 123 in broker._ib_order_map
-        assert broker._ib_order_map[123][0] == "ML4T-1"
+        assert (1, 123) in broker._ib_order_map
+        assert broker._ib_order_map[1, 123][0] == "ML4T-1"
 
         # Verify IB placeOrder was called
         mock_ib.placeOrder.assert_called_once()
@@ -509,8 +518,7 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
 
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 124
+        mock_trade = ib_trade(124)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -543,8 +551,7 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
 
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 125
+        mock_trade = ib_trade(125)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -573,8 +580,7 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
 
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 126
+        mock_trade = ib_trade(126)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -603,8 +609,7 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
 
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 130
+        mock_trade = ib_trade(130)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -655,8 +660,7 @@ class TestOrderSubmission:
         """outsideRth=True must reach the IB order object, not be silently dropped."""
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 140
+        mock_trade = ib_trade(140)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -680,8 +684,7 @@ class TestOrderSubmission:
     async def test_submit_order_passes_valid_qualification_tag(self, mock_ib_class):
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 142
+        mock_trade = ib_trade(142)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
         broker = IBBroker()
@@ -738,8 +741,7 @@ class TestOrderSubmission:
         """Without outsideRth, the order stays regular-hours only."""
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 141
+        mock_trade = ib_trade(141)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -776,8 +778,7 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
 
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 127
+        mock_trade = ib_trade(127)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -804,8 +805,7 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
 
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 128
+        mock_trade = ib_trade(128)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -833,12 +833,9 @@ class TestOrderSubmission:
         mock_ib.isConnected = MagicMock(return_value=True)
 
         # Mock different trade objects for each order
-        mock_trade1 = MagicMock()
-        mock_trade1.order.orderId = 100
-        mock_trade2 = MagicMock()
-        mock_trade2.order.orderId = 101
-        mock_trade3 = MagicMock()
-        mock_trade3.order.orderId = 102
+        mock_trade1 = ib_trade(100)
+        mock_trade2 = ib_trade(101)
+        mock_trade3 = ib_trade(102)
 
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(side_effect=[mock_trade1, mock_trade2, mock_trade3])
@@ -864,19 +861,17 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
 
         # Create mock trade objects
-        mock_trade1 = MagicMock()
+        mock_trade1 = ib_trade(200)
         mock_trade1.order.action = "BUY"
         mock_trade1.order.totalQuantity = 100
-        mock_trade1.order.orderId = 200
         mock_trade1.order.orderType = "MKT"
         mock_trade1.orderStatus.status = "Submitted"
         mock_trade1.order.account = "DU12345"
         mock_trade1.contract = Stock("AAPL", "SMART", "USD", conId=123)
 
-        mock_trade2 = MagicMock()
+        mock_trade2 = ib_trade(201)
         mock_trade2.order.action = "SELL"
         mock_trade2.order.totalQuantity = 50
-        mock_trade2.order.orderId = 201
         mock_trade2.order.orderType = "MKT"
         mock_trade2.orderStatus.status = "PreSubmitted"
         mock_trade2.order.account = "DU12345"
@@ -907,10 +902,9 @@ class TestOrderSubmission:
     @patch("ml4t.live.brokers.ib.IB")
     async def test_sync_orders_retains_ib_async_validation_warning(self, mock_ib_class):
         mock_ib = MagicMock()
-        mock_trade = MagicMock()
+        mock_trade = ib_trade(202)
         mock_trade.order.action = "BUY"
         mock_trade.order.totalQuantity = 1
-        mock_trade.order.orderId = 202
         mock_trade.order.orderType = "LMT"
         mock_trade.order.lmtPrice = 1.0
         mock_trade.orderStatus.status = "ValidationError"
@@ -924,7 +918,7 @@ class TestOrderSubmission:
         await broker._sync_orders()
 
         assert len(broker._pending_orders) == 1
-        assert broker._ib_order_map[202][0] in broker._pending_orders
+        assert broker._ib_order_map[1, 202][0] in broker._pending_orders
 
     @pytest.mark.asyncio
     @patch("ml4t.live.brokers.ib.IB")
@@ -932,10 +926,9 @@ class TestOrderSubmission:
         """Test _sync_orders preserves MOC orders from IB."""
         mock_ib = MagicMock()
 
-        mock_trade = MagicMock()
+        mock_trade = ib_trade(202)
         mock_trade.order.action = "SELL"
         mock_trade.order.totalQuantity = 40
-        mock_trade.order.orderId = 202
         mock_trade.order.orderType = "MOC"
         mock_trade.orderStatus.status = "Submitted"
         mock_trade.order.account = "DU12345"
@@ -962,10 +955,9 @@ class TestOrderSubmission:
         mock_ib.isConnected = MagicMock(return_value=True)
 
         # First, sync existing orders
-        mock_trade_sync = MagicMock()
+        mock_trade_sync = ib_trade(300)
         mock_trade_sync.order.action = "BUY"
         mock_trade_sync.order.totalQuantity = 100
-        mock_trade_sync.order.orderId = 300
         mock_trade_sync.order.orderType = "MKT"
         mock_trade_sync.orderStatus.status = "Submitted"
         mock_trade_sync.order.account = "DU12345"
@@ -983,8 +975,7 @@ class TestOrderSubmission:
         assert "ML4T-1" in broker._pending_orders
 
         # Now submit a new order
-        mock_trade_new = MagicMock()
-        mock_trade_new.order.orderId = 301
+        mock_trade_new = ib_trade(301)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade_new)
 
@@ -1003,8 +994,7 @@ class TestOrderSubmission:
         mock_ib = MagicMock()
         mock_ib.isConnected = MagicMock(return_value=True)
 
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 129
+        mock_trade = ib_trade(129)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -1042,11 +1032,10 @@ class TestOrderStatusCallbacks:
             created_at=datetime.now(),
         )
         broker._pending_orders["ML4T-1"] = order
-        broker._ib_order_map[123] = ("ML4T-1", time.time())
+        broker._ib_order_map[1, 123] = ("ML4T-1", 0)
 
         # Create mock trade with filled status
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 123
+        mock_trade = ib_trade(123)
         mock_trade.contract = qualified_stock(Stock("AAPL"))[0]
         mock_trade.orderStatus.status = "Filled"
         mock_trade.orderStatus.avgFillPrice = 150.5
@@ -1062,7 +1051,7 @@ class TestOrderStatusCallbacks:
         assert order.filled_at is not None
         assert "ML4T-1" not in broker._pending_orders
         # _ib_order_map cleanup is scheduled (not immediate for filled orders)
-        assert 123 in broker._ib_order_map
+        assert (1, 123) in broker._ib_order_map
 
     def test_on_order_status_cancelled(self):
         """Test _on_order_status handles cancelled orders."""
@@ -1082,11 +1071,10 @@ class TestOrderStatusCallbacks:
             created_at=datetime.now(),
         )
         broker._pending_orders["ML4T-2"] = order
-        broker._ib_order_map[124] = ("ML4T-2", time.time())
+        broker._ib_order_map[1, 124] = ("ML4T-2", 0)
 
         # Create mock trade with cancelled status
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 124
+        mock_trade = ib_trade(124)
         mock_trade.contract = qualified_stock(Stock("GOOGL"))[0]
         mock_trade.orderStatus.status = "Cancelled"
 
@@ -1096,15 +1084,14 @@ class TestOrderStatusCallbacks:
         # Verify order was updated, removed from pending, and cleanup was immediate
         assert order.status == OrderStatus.CANCELLED
         assert "ML4T-2" not in broker._pending_orders
-        assert 124 not in broker._ib_order_map  # Immediate cleanup for cancelled
+        assert (1, 124) not in broker._ib_order_map  # Immediate cleanup for cancelled
 
     def test_on_order_status_unknown_order(self):
         """Test _on_order_status ignores unknown IB order IDs."""
         broker = IBBroker()
 
         # Create mock trade for unknown order
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 999
+        mock_trade = ib_trade(999)
         mock_trade.orderStatus.status = "Filled"
 
         # Should not raise, just return early
@@ -1119,18 +1106,17 @@ class TestOrderStatusCallbacks:
         broker = IBBroker()
 
         # Map exists but order already removed
-        broker._ib_order_map[125] = ("ML4T-3", time.time())
+        broker._ib_order_map[1, 125] = ("ML4T-3", 0)
 
         # Create mock trade
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 125
+        mock_trade = ib_trade(125)
         mock_trade.orderStatus.status = "Filled"
 
         # Should not raise, just return early
         broker._on_order_status(mock_trade)
 
         # Map still exists (no cleanup triggered)
-        assert 125 in broker._ib_order_map
+        assert (1, 125) in broker._ib_order_map
 
     def test_on_order_status_partial_fill(self):
         """Test _on_order_status with partial fill (doesn't remove from pending)."""
@@ -1149,11 +1135,10 @@ class TestOrderStatusCallbacks:
             created_at=datetime.now(),
         )
         broker._pending_orders["ML4T-4"] = order
-        broker._ib_order_map[126] = ("ML4T-4", time.time())
+        broker._ib_order_map[1, 126] = ("ML4T-4", 0)
 
         # Create mock trade with 'PartiallyFilled' status (not 'Filled')
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 126
+        mock_trade = ib_trade(126)
         mock_trade.contract = qualified_stock(Stock("TSLA"))[0]
         mock_trade.orderStatus.status = "PartiallyFilled"
         mock_trade.orderStatus.avgFillPrice = 200.0
@@ -1165,7 +1150,7 @@ class TestOrderStatusCallbacks:
         # Order should remain pending (only 'Filled' and 'Cancelled' handled)
         assert order.status == OrderStatus.PENDING
         assert "ML4T-4" in broker._pending_orders
-        assert 126 in broker._ib_order_map
+        assert (1, 126) in broker._ib_order_map
 
     @pytest.mark.parametrize("status", ["ValidationError", "ApiUpdate"])
     def test_on_order_status_retains_ib_async_active_warning_status(self, status):
@@ -1182,9 +1167,8 @@ class TestOrderStatusCallbacks:
         )
         broker._connected = True
         broker._pending_orders[order.order_id] = order
-        broker._ib_order_map[127] = (order.order_id, time.time())
-        trade = MagicMock()
-        trade.order.orderId = 127
+        broker._ib_order_map[1, 127] = (order.order_id, 0)
+        trade = ib_trade(127)
         trade.contract = qualified_stock(Stock("AAPL"))[0]
         trade.orderStatus.status = status
         trade.orderStatus.filled = 0
@@ -1195,7 +1179,7 @@ class TestOrderStatusCallbacks:
         assert broker._snapshot_error is None
         assert broker._connected is True
         assert broker._pending_orders[order.order_id] is order
-        assert broker._ib_order_map[127][0] == order.order_id
+        assert broker._ib_order_map[1, 127][0] == order.order_id
 
     def test_on_order_status_multiple_orders(self):
         """Test _on_order_status handles multiple orders correctly."""
@@ -1226,12 +1210,11 @@ class TestOrderStatusCallbacks:
 
         broker._pending_orders["ML4T-10"] = order1
         broker._pending_orders["ML4T-11"] = order2
-        broker._ib_order_map[200] = ("ML4T-10", time.time())
-        broker._ib_order_map[201] = ("ML4T-11", time.time())
+        broker._ib_order_map[1, 200] = ("ML4T-10", 0)
+        broker._ib_order_map[1, 201] = ("ML4T-11", 0)
 
         # Fill first order
-        mock_trade1 = MagicMock()
-        mock_trade1.order.orderId = 200
+        mock_trade1 = ib_trade(200)
         mock_trade1.contract = qualified_stock(Stock("AAPL"))[0]
         mock_trade1.orderStatus.status = "Filled"
         mock_trade1.orderStatus.avgFillPrice = 150.0
@@ -1239,8 +1222,7 @@ class TestOrderStatusCallbacks:
         broker._on_order_status(mock_trade1)
 
         # Cancel second order
-        mock_trade2 = MagicMock()
-        mock_trade2.order.orderId = 201
+        mock_trade2 = ib_trade(201)
         mock_trade2.contract = qualified_stock(Stock("GOOGL"))[0]
         mock_trade2.orderStatus.status = "Cancelled"
         broker._on_order_status(mock_trade2)
@@ -1249,8 +1231,8 @@ class TestOrderStatusCallbacks:
         assert order1.status == OrderStatus.FILLED
         assert order2.status == OrderStatus.CANCELLED
         assert len(broker._pending_orders) == 0
-        assert 200 in broker._ib_order_map  # Delayed cleanup
-        assert 201 not in broker._ib_order_map  # Immediate cleanup
+        assert (1, 200) in broker._ib_order_map  # Delayed cleanup
+        assert (1, 201) not in broker._ib_order_map  # Immediate cleanup
 
     @pytest.mark.asyncio
     async def test_order_lifecycle_integration(self):
@@ -1261,8 +1243,7 @@ class TestOrderStatusCallbacks:
         mock_ib.isConnected = MagicMock(return_value=True)
 
         # Mock trade returned by placeOrder
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 300
+        mock_trade = ib_trade(300)
         mock_trade.contract = qualified_stock(Stock("AAPL"))[0]
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
@@ -1277,11 +1258,10 @@ class TestOrderStatusCallbacks:
         # Verify order is pending
         assert order.status == OrderStatus.PENDING
         assert len(broker._pending_orders) == 1
-        assert 300 in broker._ib_order_map
+        assert (1, 300) in broker._ib_order_map
 
         # Simulate IB callback for filled order
-        mock_trade_callback = MagicMock()
-        mock_trade_callback.order.orderId = 300
+        mock_trade_callback = ib_trade(300)
         mock_trade_callback.contract = qualified_stock(Stock("AAPL"))[0]
         mock_trade_callback.orderStatus.status = "Filled"
         mock_trade_callback.orderStatus.avgFillPrice = 150.25
@@ -1312,7 +1292,7 @@ class TestOrderStatusCallbacks:
             created_at=datetime.now(),
         )
         broker._pending_orders["ML4T-5"] = order
-        broker._ib_order_map[127] = ("ML4T-5", time.time())
+        broker._ib_order_map[1, 127] = ("ML4T-5", 0)
 
         # Mock asyncio.get_event_loop().call_later
         with patch("asyncio.get_event_loop") as mock_get_loop:
@@ -1320,8 +1300,7 @@ class TestOrderStatusCallbacks:
             mock_get_loop.return_value = mock_loop
 
             # Create filled trade
-            mock_trade = MagicMock()
-            mock_trade.order.orderId = 127
+            mock_trade = ib_trade(127)
             mock_trade.contract = qualified_stock(Stock("MSFT"))[0]
             mock_trade.orderStatus.status = "Filled"
             mock_trade.orderStatus.avgFillPrice = 300.0
@@ -1352,11 +1331,10 @@ class TestOrderStatusCallbacks:
             created_at=datetime.now(),
         )
         broker._pending_orders["ML4T-6"] = order
-        broker._ib_order_map[128] = ("ML4T-6", time.time())
+        broker._ib_order_map[1, 128] = ("ML4T-6", 0)
 
         # Create cancelled trade
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 128
+        mock_trade = ib_trade(128)
         mock_trade.contract = qualified_stock(Stock("AMZN"))[0]
         mock_trade.orderStatus.status = "Cancelled"
 
@@ -1364,7 +1342,7 @@ class TestOrderStatusCallbacks:
 
         # Verify immediate cleanup (not scheduled)
         assert order.status == OrderStatus.CANCELLED
-        assert 128 not in broker._ib_order_map  # Immediate removal
+        assert (1, 128) not in broker._ib_order_map  # Immediate removal
         assert "ML4T-6" not in broker._pending_orders
 
 
@@ -1389,11 +1367,10 @@ class TestOrderCancellation:
             created_at=datetime.now(),
         )
         broker._pending_orders["ML4T-1"] = order
-        broker._ib_order_map[123] = ("ML4T-1", time.time())
+        broker._ib_order_map[1, 123] = ("ML4T-1", 0)
 
         # Mock open trade
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 123
+        mock_trade = ib_trade(123)
         mock_trade.contract = qualified_stock(Stock("AAPL"))[0]
         mock_ib = MagicMock()
         mock_ib.openTrades = MagicMock(return_value=[mock_trade])
@@ -1425,7 +1402,7 @@ class TestOrderCancellation:
         broker = IBBroker()
 
         # Order in map but not in open trades
-        broker._ib_order_map[124] = ("ML4T-2", time.time())
+        broker._ib_order_map[1, 124] = ("ML4T-2", 0)
 
         # Mock empty open trades
         mock_ib = MagicMock()
@@ -1445,7 +1422,7 @@ class TestOrderCancellation:
         broker = IBBroker()
 
         # Order ML4T-3 was filled (still in tracking map but not in open trades)
-        broker._ib_order_map[125] = ("ML4T-3", time.time())
+        broker._ib_order_map[1, 125] = ("ML4T-3", 0)
 
         # Not in open trades (filled orders are removed)
         mock_ib = MagicMock()
@@ -1488,15 +1465,13 @@ class TestOrderCancellation:
 
         broker._pending_orders["ML4T-10"] = order1
         broker._pending_orders["ML4T-11"] = order2
-        broker._ib_order_map[200] = ("ML4T-10", time.time())
-        broker._ib_order_map[201] = ("ML4T-11", time.time())
+        broker._ib_order_map[1, 200] = ("ML4T-10", 0)
+        broker._ib_order_map[1, 201] = ("ML4T-11", 0)
 
         # Mock two open trades
-        mock_trade1 = MagicMock()
-        mock_trade1.order.orderId = 200
+        mock_trade1 = ib_trade(200)
         mock_trade1.contract = qualified_stock(Stock("AAPL"))[0]
-        mock_trade2 = MagicMock()
-        mock_trade2.order.orderId = 201
+        mock_trade2 = ib_trade(201)
         mock_trade2.contract = qualified_stock(Stock("GOOGL"))[0]
 
         mock_ib = MagicMock()
@@ -1520,8 +1495,7 @@ class TestOrderCancellation:
         mock_ib.isConnected = MagicMock(return_value=True)
 
         # Mock trade for submission
-        mock_trade_submit = MagicMock()
-        mock_trade_submit.order.orderId = 300
+        mock_trade_submit = ib_trade(300)
         mock_trade_submit.contract = qualified_stock(Stock("TSLA"))[0]
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade_submit)
@@ -1538,8 +1512,7 @@ class TestOrderCancellation:
         assert len(broker._pending_orders) == 1
 
         # Mock open trades for cancellation
-        mock_trade_cancel = MagicMock()
-        mock_trade_cancel.order.orderId = 300
+        mock_trade_cancel = ib_trade(300)
         mock_trade_cancel.contract = qualified_stock(Stock("TSLA"))[0]
         mock_ib.openTrades = MagicMock(return_value=[mock_trade_cancel])
         mock_ib.cancelOrder = MagicMock()
@@ -1549,8 +1522,7 @@ class TestOrderCancellation:
         assert result is True
 
         # Simulate IB callback for cancelled order
-        mock_trade_callback = MagicMock()
-        mock_trade_callback.order.orderId = 300
+        mock_trade_callback = ib_trade(300)
         mock_trade_callback.contract = qualified_stock(Stock("TSLA"))[0]
         mock_trade_callback.orderStatus.status = "Cancelled"
 
@@ -1559,7 +1531,7 @@ class TestOrderCancellation:
         # Verify order was cancelled
         assert order.status == OrderStatus.CANCELLED
         assert len(broker._pending_orders) == 0
-        assert 300 not in broker._ib_order_map  # Immediate cleanup
+        assert (1, 300) not in broker._ib_order_map  # Immediate cleanup
 
     @pytest.mark.asyncio
     async def test_cancel_order_with_wrong_ib_order_id(self):
@@ -1574,18 +1546,15 @@ class TestOrderCancellation:
             order_id="ML4T-2",
         )
         # Multiple orders in tracking map
-        broker._ib_order_map[100] = ("ML4T-1", time.time())
-        broker._ib_order_map[101] = ("ML4T-2", time.time())
-        broker._ib_order_map[102] = ("ML4T-3", time.time())
+        broker._ib_order_map[1, 100] = ("ML4T-1", 0)
+        broker._ib_order_map[1, 101] = ("ML4T-2", 0)
+        broker._ib_order_map[1, 102] = ("ML4T-3", 0)
 
         # Mock open trades
-        mock_trade1 = MagicMock()
-        mock_trade1.order.orderId = 100
-        mock_trade2 = MagicMock()
-        mock_trade2.order.orderId = 101
+        mock_trade1 = ib_trade(100)
+        mock_trade2 = ib_trade(101)
         mock_trade2.contract = qualified_stock(Stock("AAPL"))[0]
-        mock_trade3 = MagicMock()
-        mock_trade3.order.orderId = 102
+        mock_trade3 = ib_trade(102)
 
         mock_ib = MagicMock()
         mock_ib.openTrades = MagicMock(return_value=[mock_trade1, mock_trade2, mock_trade3])
@@ -1614,7 +1583,7 @@ class TestOrderCancellation:
         assert result1 is False
 
         # Add to map but not in open trades
-        broker._ib_order_map[999] = ("ML4T-999", time.time())
+        broker._ib_order_map[1, 999] = ("ML4T-999", 0)
         result2 = await broker.cancel_order_async("ML4T-999")
         assert result2 is False
 
@@ -1627,8 +1596,7 @@ class TestOrderCancellation:
         mock_ib.isConnected = MagicMock(return_value=True)
 
         # Mock trade for submission
-        mock_trade = MagicMock()
-        mock_trade.order.orderId = 400
+        mock_trade = ib_trade(400)
         mock_ib.qualifyContractsAsync = AsyncMock(side_effect=qualified_stock)
         mock_ib.placeOrder = MagicMock(return_value=mock_trade)
 
@@ -1660,6 +1628,7 @@ async def test_ib_foreign_account_cannot_overwrite_stock_or_receive_order(monkey
     assert (await broker.get_positions_async())["AAPL"].quantity == 100
     broker._connected = True
     broker.ib.client._apiReady = True
+    broker.ib.wrapper.clientId = 1
     broker.ib.client._reqIdSeq = 1
     place = MagicMock()
     monkeypatch.setattr(broker.ib.client, "placeOrder", place)
@@ -1727,6 +1696,7 @@ async def test_unresolved_stock_cannot_reach_ib(monkeypatch, matches):
     broker = IBBroker(account="DU1")
     broker._connected = True
     broker.ib.client._apiReady = True
+    broker.ib.wrapper.clientId = 1
     broker.ib.client._reqIdSeq = 1
     place = MagicMock()
     monkeypatch.setattr(broker.ib.client, "placeOrder", place)
@@ -1770,6 +1740,7 @@ async def test_ib_cannot_silently_ignore_routing_overrides(monkeypatch, terms):
     broker = IBBroker(account="DU1")
     broker._connected = True
     broker.ib.client._apiReady = True
+    broker.ib.wrapper.clientId = 1
     broker.ib.client._reqIdSeq = 1
     place = MagicMock()
     monkeypatch.setattr(broker.ib.client, "placeOrder", place)
@@ -1777,3 +1748,133 @@ async def test_ib_cannot_silently_ignore_routing_overrides(monkeypatch, terms):
     with pytest.raises(ValueError, match="USD stock"):
         await broker.submit_order_async("AAPL", 1, **terms)
     place.assert_not_called()
+
+
+def open_stock(broker, client, permanent, number=27, quantity=2):
+    from ib_async import MarketOrder, OrderState
+
+    broker.ib.wrapper.openOrder(
+        number,
+        Stock("AAPL", "SMART", "USD", conId=123),
+        MarketOrder(
+            "BUY", quantity, account="DU1", orderId=number, clientId=client, permId=permanent
+        ),
+        OrderState(status="Submitted"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_other_client_fill_cannot_clear_still_open_order():
+    broker = IBBroker(account="DU1")
+    broker.ib.orderStatusEvent += broker._on_order_status
+    open_stock(broker, 1, 101)
+    await broker._sync_orders()
+    (first,) = await broker.get_pending_orders_async()
+    open_stock(broker, 2, 102)
+    wrapper = broker.ib.wrapper
+    wrapper.orderStatus(27, "Filled", 2, 0, 190, 102, 0, 190, 2, "")
+    assert [t.order.clientId for t in broker.ib.openTrades()] == [1]
+    assert await broker.get_pending_orders_async() == [first]
+    assert first.filled_quantity == 0
+
+
+@pytest.mark.asyncio
+async def test_two_clients_restore_partial_fills_and_cancel_only_the_owned_order(monkeypatch):
+    broker = IBBroker(account="DU1", client_id=1)
+    broker.ib.orderStatusEvent += broker._on_order_status
+    open_stock(broker, 2, 102, quantity=3)
+    open_stock(broker, 1, 101)
+    wrapper = broker.ib.wrapper
+    wrapper.orderStatus(27, "Submitted", 1, 1, 180, 101, 0, 180, 1, "")
+    await broker._sync_orders()
+    other, ours = await broker.get_pending_orders_async()
+    assert ours.filled_quantity == 1
+    assert ours.filled_price == 180
+    for filled in (1, 0):
+        wrapper.orderStatus(27, "Submitted", filled, 2 - filled, 180, 101, 0, 180, 1, "")
+    assert ours.filled_quantity == 1
+    assert other.filled_quantity == 0
+    cancel = MagicMock()
+    monkeypatch.setattr(broker.ib.client, "cancelOrder", cancel)
+    assert not await broker.cancel_order_async(other.order_id)
+    cancel.assert_not_called()
+    assert await broker.cancel_order_async(ours.order_id)
+    cancel.assert_called_once()
+    assert wrapper.trades[1, 27].orderStatus.status == "PendingCancel"
+    assert wrapper.trades[2, 27].orderStatus.status == "Submitted"
+    wrapper.orderStatus(27, "Cancelled", 1, 1, 180, 101, 0, 180, 1, "")
+    assert await broker.get_pending_orders_async() == [other]
+
+
+@pytest.mark.asyncio
+async def test_manual_orders_share_zero_number_without_sharing_fills(monkeypatch):
+    broker = IBBroker(account="DU1", client_id=0)
+    broker.ib.orderStatusEvent += broker._on_order_status
+    open_stock(broker, 0, 101, 0)
+    open_stock(broker, 0, 102, 0)
+    await broker._sync_orders()
+    first, second = await broker.get_pending_orders_async()
+    cancel = MagicMock()
+    monkeypatch.setattr(broker.ib.client, "cancelOrder", cancel)
+    assert not await broker.cancel_order_async(first.order_id)
+    cancel.assert_not_called()
+    broker.ib.wrapper.orderStatus(0, "Filled", 2, 0, 190, 102, 0, 190, 0, "")
+    assert second.status == OrderStatus.FILLED
+    assert await broker.get_pending_orders_async() == [first]
+
+
+@pytest.mark.asyncio
+async def test_permanent_id_conflict_invalidates_snapshot_without_consuming_fill():
+    broker = IBBroker(account="DU1")
+    broker.ib.orderStatusEvent += broker._on_order_status
+    open_stock(broker, 1, 101)
+    await broker._sync_orders()
+    (first,) = await broker.get_pending_orders_async()
+    broker.ib.wrapper.orderStatus(27, "Filled", 2, 0, 190, 999, 0, 190, 1, "")
+    with pytest.raises(RuntimeError, match="identity"):
+        await broker.get_pending_orders_async()
+    assert first.filled_quantity == 0
+    assert first.status == OrderStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_missing_manual_identity_cannot_partially_replace_snapshot():
+    broker = IBBroker(account="DU1")
+    open_stock(broker, 1, 101)
+    await broker._sync_orders()
+    original = await broker.get_pending_orders_async()
+    open_stock(broker, 0, 0, 0)
+    with pytest.raises(RuntimeError, match="identity"):
+        await broker._sync_orders()
+    assert list(broker._pending_orders.values()) == original
+
+
+@pytest.mark.asyncio
+async def test_foreign_client_order_cannot_cancel_local_order_with_same_number(monkeypatch):
+    broker = IBBroker(account="DU1", client_id=1)
+    open_stock(broker, 2, 102)
+    await broker._sync_orders()
+    (foreign,) = await broker.get_pending_orders_async()
+    open_stock(broker, 1, 101)
+    cancel = MagicMock()
+    monkeypatch.setattr(broker.ib.client, "cancelOrder", cancel)
+    assert not await broker.cancel_order_async(foreign.order_id)
+    cancel.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_submission_learns_permanent_id_before_reused_number_can_cancel(monkeypatch):
+    broker = IBBroker(account="DU1", client_id=1)
+    broker._connected = True
+    broker.ib.client._apiReady = True
+    broker.ib.wrapper.clientId = 1
+    broker.ib.client._reqIdSeq = 27
+    broker.ib.orderStatusEvent += broker._on_order_status
+    monkeypatch.setattr(broker.ib.client, "placeOrder", MagicMock())
+    monkeypatch.setattr(broker.ib, "qualifyContractsAsync", AsyncMock(side_effect=qualified_stock))
+    order = await broker.submit_order_async("AAPL", 2)
+    broker.ib.wrapper.orderStatus(27, "Submitted", 0, 2, 0, 101, 0, 0, 1, "")
+    broker.ib.wrapper.orderStatus(27, "Cancelled", 0, 2, 0, 102, 0, 0, 1, "")
+    with pytest.raises(RuntimeError, match="identity"):
+        await broker.get_pending_orders_async()
+    assert order.status == OrderStatus.PENDING

@@ -35,6 +35,13 @@ type, foreign currency or conflicting contract ID in the selected account stops
 reconciliation and blocks submissions. Check the account in TWS before reconnecting.
 The adapter cannot trade futures or options.
 
+Two API clients can use the same order number. On reconnect, the adapter matches
+each visible order by client and number, checks the permanent ID when available,
+and restores cumulative fills. A manual order with a nonpositive number needs a
+permanent ID. To cancel an order, use the originating API client or manage manual
+orders in TWS. The adapter returns `False` without sending a cancellation for
+another client or a nonpositive order number.
+
 ```python
 from ml4t.live import IBBroker
 

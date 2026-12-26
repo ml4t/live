@@ -328,6 +328,9 @@ def ib_update(order_id: int, status: str, filled: float, price: float = 0.0) -> 
     update = MagicMock()
     update.contract = SimpleNamespace(symbol="SPY", currency="USD", secType="STK", conId=1)
     update.order.orderId = order_id
+    update.order.clientId = 1
+    update.order.permId = 0
+    update.orderStatus.permId = 0
     update.orderStatus.status = status
     update.orderStatus.filled = filled
     update.orderStatus.avgFillPrice = price
@@ -349,7 +352,7 @@ def seed_ib_order() -> tuple[IBBroker, Order]:
     broker = IBBroker()
     order = pending_order()
     broker._pending_orders[order.order_id] = order
-    broker._ib_order_map[1] = (order.order_id, 0.0)
+    broker._ib_order_map[1, 1] = (order.order_id, 0.0)
     return broker, order
 
 
@@ -389,7 +392,7 @@ def test_ib_reject_and_cancel_are_terminal(status: str, expected: OrderStatus) -
 
     assert order.status is expected
     assert order.order_id not in broker._pending_orders
-    assert 1 not in broker._ib_order_map
+    assert (1, 1) not in broker._ib_order_map
 
 
 @pytest.mark.asyncio
