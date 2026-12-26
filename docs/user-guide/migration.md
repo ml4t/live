@@ -77,6 +77,23 @@ after the opening event is rejected. Client opening execution uses the official 
 opening event. Broker-native opening execution requires the venue's declared opening-auction
 capability and submission before that event.
 
+For a client opening target, the feed's event time must identify the scheduled open of
+the effective session. The first observation at 09:35 is ineligible for a 09:30 open,
+even if its bar includes an opening price. The calendar determines the instant, including
+overnight sessions. A right-labelled or completed closing bar does not identify that instant.
+
+Paper and live routing also require a configured `max_data_staleness_seconds`. Live checks
+elapsed time from the open through validation and again before each child submission. A
+configured provider event age limit still applies to typed feeds. A client order can fill
+at a different price from the official open. For historical shadow research, a session
+label can supply the date of a daily open. With `calendar=None`, shadow replay uses the
+observation itself. Neither convention authorizes external opening orders.
+
+Live records missed openings as `opening_target_expired` and saves those IDs as processed.
+They will not run on restart. A later session needs its own target. Missing prices in any
+due target stop the batch before submission. If a batch was already staged when the window
+expired, reconcile it as an interrupted batch before restarting.
+
 Use `keep_cash` or `reject` for rounding residuals. Live rejects
 `largest_remainder` at registration. Backtest can allocate an extra share under
 that policy, so changing it requires checking the resulting quantities.

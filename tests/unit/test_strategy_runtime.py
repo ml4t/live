@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 
 import pytest
@@ -21,6 +21,7 @@ from ml4t.specs import (
     ResidualPolicy,
     RoundingPolicy,
     TargetMeasure,
+    TimestampSemantics,
 )
 from ml4t.specs import OrderSide as SpecOrderSide
 
@@ -139,6 +140,7 @@ class RuntimeBroker:
 class PersistentRuntimeBroker(RuntimeBroker):
     def __init__(self) -> None:
         super().__init__()
+        self.config = LiveRiskConfig(shadow_mode=True)
         self.portable_state: dict[str, Any] = {}
 
     def load_portable_strategy_state(self) -> dict[str, Any]:
@@ -397,7 +399,96 @@ async def test_initial_target_matches_backtest_child_and_persists_lineage(tmp_pa
     assert persisted["children"][0] == child.to_dict()
 
 
+@pytest.fixture
+def opening_clock(monkeypatch):
+    """Replay the real session and receipt clock for offline paper adapters."""
+    import ml4t.live.runtime as runtime_module
+
+    clock = [bar(10)[0]]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(runtime_module, "datetime", Clock)
+    for feed in (RuntimeFeed, RecoveringRuntimeFeed):
+        monkeypatch.setattr(feed, "feed_spec", FeedSpec(time_contract_version=2, calendar="NYSE"))
+    return clock
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("seconds,allowed", [(0, True), (2, True), (2.001, False), (-1, False)])
+async def test_opening_event_receipt_respects_configured_age(
+    tmp_path, opening_clock, seconds, allowed
+):
+    opening_clock[0] += timedelta(seconds=seconds)
+    venue = RuntimeBroker()
+    safe = SafeBroker(venue, risk_config(tmp_path, shadow_mode=False, max_data_staleness_seconds=2))
+    runtime = direct_runtime(safe)
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    runtime.register_target_intent(target_intent())
+    try:
+        if allowed:
+            await runtime.process_market_event(*bar(10))
+        else:
+            with pytest.raises(LiveIntentError, match="missed.*opening"):
+                await runtime.process_market_event(*bar(10))
+        assert venue.submit_calls == int(allowed)
+    finally:
+        safe.close_persistence()
+
+
+@pytest.mark.asyncio
+async def test_opening_cannot_age_out_during_account_lookup(tmp_path, opening_clock):
+    class SlowAccount(RuntimeBroker):
+        async def get_account_value_async(self):
+            opening_clock[0] += timedelta(seconds=3)
+            return await super().get_account_value_async()
+
+    raw = SlowAccount()
+    safe = SafeBroker(raw, risk_config(tmp_path, shadow_mode=False, max_data_staleness_seconds=2))
+    runtime = direct_runtime(safe)
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    runtime.register_target_intent(target_intent())
+    with pytest.raises(LiveIntentError, match="expired during validation"):
+        await runtime.process_market_event(*bar(10))
+    assert raw.submit_calls == 0
+    assert direct_runtime(safe).children == ()
+    assert safe.load_portable_strategy_state()["processed_targets"] == ["initial-portfolio"]
+    safe.close_persistence()
+
+
+@pytest.mark.asyncio
+async def test_expiry_after_first_child_preserves_interrupted_batch(tmp_path, opening_clock):
+    class SlowReply(RuntimeBroker):
+        async def submit_order_async(self, *args, **kwargs):
+            order = await super().submit_order_async(*args, **kwargs)
+            opening_clock[0] += timedelta(seconds=3)
+            return order
+
+    raw = SlowReply()
+    safe = SafeBroker(raw, risk_config(tmp_path, shadow_mode=False, max_data_staleness_seconds=2))
+    runtime = direct_runtime(safe)
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    runtime.register_target_intent(
+        replace(
+            target_intent(),
+            targets=tuple(AssetTarget(a, TargetMeasure.WEIGHT, 0.1) for a in ("QQQ", "SPY")),
+        )
+    )
+    timestamp, data, context = bar(10)
+    data["QQQ"] = data["SPY"].copy()
+    with pytest.raises(LiveIntentError, match="expired during dispatch"):
+        await runtime.process_market_event(timestamp, data, context)
+    assert raw.submit_calls == 1
+    with pytest.raises(LiveIntentError, match="Interrupted target"):
+        direct_runtime(safe)
+    safe.close_persistence()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("opening_clock")
 async def test_order_trace_keeps_native_fill_identity_and_unknown_replacement(tmp_path) -> None:
     broker = FillBroker(partial_quantity=100)
     engine = LiveEngine(
@@ -460,6 +551,7 @@ async def test_order_trace_keeps_risk_rejection_without_a_native_order(tmp_path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lost_ack", [False, True])
+@pytest.mark.usefixtures("opening_clock")
 async def test_restart_never_replays_an_interrupted_opening_batch(tmp_path, lost_ack) -> None:
     class OfflineBroker(RuntimeBroker):
         async def submit_order_async(self, *args, **kwargs):
@@ -501,9 +593,21 @@ async def test_restart_never_replays_an_interrupted_opening_batch(tmp_path, lost
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("opening_clock")
 async def test_recovery_preserves_target_pending_and_rule_state_without_duplicate_intent(
-    tmp_path,
+    tmp_path, monkeypatch
 ) -> None:
+    import ml4t.live.engine as engine_module
+
+    # Let the trading-time watchdog advance inside the replayed NYSE session.
+    start = datetime.now(UTC)
+
+    class WatchdogClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (bar(10)[0] + (datetime.now(UTC) - start)).astimezone(tz)
+
+    monkeypatch.setattr(engine_module, "datetime", WatchdogClock)
     recovered_bar = asyncio.Event()
 
     class RecoveryTargetStrategy(InitialTargetStrategy):
@@ -615,6 +719,7 @@ async def test_restart_deduplicates_target_and_restores_shadow_position(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("opening_clock")
 async def test_partial_fill_and_remaining_intent_survive_restart_without_resubmission(
     tmp_path,
 ) -> None:
@@ -757,6 +862,7 @@ async def test_kill_switch_policy_can_block_rule_reduction_explicitly(tmp_path) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("halt_on_failure", [True, False])
+@pytest.mark.usefixtures("opening_clock")
 async def test_unconfirmed_exit_is_never_resent_even_when_runtime_can_continue(
     tmp_path,
     halt_on_failure: bool,
@@ -833,6 +939,7 @@ async def test_partial_rule_exit_persists_exact_position_and_rule_remainder(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("opening_clock")
 async def test_pending_partial_rule_exit_reconciles_cumulative_fills_without_duplicate(
     tmp_path,
 ) -> None:
@@ -1065,6 +1172,88 @@ async def test_future_and_already_satisfied_targets_submit_no_child_orders() -> 
 
     assert satisfied.children == ()
     assert satisfied_broker.submit_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "opening",
+    [datetime(2026, 8, 10, 13, 30, tzinfo=UTC), datetime(2026, 11, 27, 14, 30, tzinfo=UTC)],
+)
+@pytest.mark.parametrize("delay", [0, 1, 300])
+async def test_opening_intent_expires_without_eligible_event(opening, delay):
+    broker = PersistentRuntimeBroker()
+    runtime = direct_runtime(broker)
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    runtime.register_target_intent(target_intent(session=opening.date()))
+    event = opening + timedelta(seconds=delay)
+    if delay:
+        with pytest.raises(LiveIntentError, match="missed.*opening"):
+            await runtime.process_market_event(event, bar(10)[1], {})
+    else:
+        await runtime.process_market_event(event, bar(10)[1], {})
+    assert broker.submit_calls == (0 if delay else 1)
+    assert broker.portable_state["processed_targets"] == ["initial-portfolio"]
+    restored = direct_runtime(broker)
+    await restored.process_market_event(event, bar(10)[1], {})
+    assert broker.submit_calls == (0 if delay else 1)
+
+
+@pytest.mark.asyncio
+async def test_missed_session_does_not_block_a_new_opening_after_restart():
+    broker = PersistentRuntimeBroker()
+    runtime = direct_runtime(broker)
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    runtime.register_target_intent(target_intent())
+    runtime.register_target_intent(target_intent(intent_id="next", session=date(2026, 8, 11)))
+    restored = direct_runtime(broker)
+    await restored.process_market_event(*bar(11))
+    assert [child.target_intent_id for child in restored.children] == ["next"]
+    assert broker.submit_calls == 1
+    assert set(broker.portable_state["processed_targets"]) == {"initial-portfolio", "next"}
+
+
+@pytest.mark.asyncio
+async def test_missing_second_opening_price_cannot_submit_first_target():
+    broker = PersistentRuntimeBroker()
+    runtime = direct_runtime(broker)
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    runtime.register_target_intent(target_intent())
+    runtime.register_target_intent(
+        replace(
+            target_intent(intent_id="second"),
+            targets=(AssetTarget("QQQ", TargetMeasure.WEIGHT, 0.25),),
+        )
+    )
+    with pytest.raises(LiveIntentError, match="no data for QQQ"):
+        await runtime.process_market_event(*bar(10))
+    assert broker.submit_calls == 0
+    assert runtime.children == ()
+    assert broker.portable_state["processed_targets"] == []
+
+
+@pytest.mark.asyncio
+async def test_daily_session_label_is_research_evidence_only(tmp_path):
+    spec = FeedSpec(time_contract_version=2, timestamp_semantics=TimestampSemantics.SESSION_LABEL)
+    label = datetime(2026, 8, 10, tzinfo=UTC)
+    for shadow in [True, False]:
+        raw = RuntimeBroker()
+        safe = SafeBroker(raw, risk_config(tmp_path / str(shadow), shadow_mode=shadow))
+        runtime = LiveStrategyRuntime(
+            safe,
+            default_live_execution_policy(opening_auction=ExecutionBehavior.CLIENT),
+            LifecycleVersion.V1,
+            feed_spec=spec,
+        )
+        runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+        runtime.register_target_intent(target_intent())
+        if shadow:
+            await runtime.process_market_event(label, bar(10)[1], {})
+            assert safe.positions["SPY"].quantity == 500
+        else:
+            with pytest.raises(LiveIntentError, match="opening"):
+                await runtime.process_market_event(label, bar(10)[1], {})
+        assert raw.submit_calls == 0
+        safe.close_persistence()
 
 
 @pytest.mark.asyncio

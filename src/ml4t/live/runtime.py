@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 from ml4t.backtest import IntentOutcome, IntentReconciliation
@@ -13,6 +13,7 @@ from ml4t.backtest.risk.types import ActionType, PositionState
 from ml4t.backtest.types import Order, OrderSide, OrderStatus, OrderType
 from ml4t.specs import (
     UNSET_CALENDAR,
+    BarLabel,
     BarPathPolicy,
     CalendarUnset,
     CanonicalChildOrderIntent,
@@ -50,6 +51,7 @@ from .temporal import LiveCalendar
 
 if TYPE_CHECKING:
     from ml4t.backtest.risk.position import PositionRule
+    from ml4t.backtest.types import Position
     from ml4t.specs import ExecutionFill
 
     from .protocols import AsyncBrokerProtocol
@@ -361,6 +363,45 @@ class LiveStrategyRuntime:
                     "before restarting. Submission may have succeeded."
                 )
 
+    def _expire_targets(
+        self, targets: list[CanonicalTargetIntent], timestamp: datetime, reason: str
+    ) -> None:
+        record = getattr(self.broker, "record_event", None)
+        for intent in targets:
+            if callable(record):
+                record(
+                    "opening_target_expired",
+                    intent_id=intent.intent_id,
+                    session=intent.effective_session.isoformat(),
+                    event_time=timestamp.isoformat(),
+                    reason=reason,
+                )
+            self._processed_targets.add(intent.intent_id)
+        self._persist()
+
+    def _eligible_opening(self, timestamp: datetime, label: date) -> datetime | None:
+        config = getattr(self.broker, "config", None)
+        shadow = getattr(config, "shadow_mode", False)
+        session = self._temporal.session(label)
+        if session is None:
+            return timestamp if shadow and self.calendar is None else None
+        semantics = self.feed_spec.timestamp_semantics
+        if semantics is TimestampSemantics.SESSION_LABEL:
+            return session.opening if shadow else None
+        if (
+            semantics is not TimestampSemantics.EVENT_TIME
+            or self.feed_spec.bar_label is BarLabel.RIGHT
+            or timestamp != session.opening
+        ):
+            return None
+        if not shadow:
+            now = datetime.now(UTC)
+            age = (now - timestamp).total_seconds()
+            limit = getattr(config, "max_data_staleness_seconds", None)
+            if limit is None or not 0 <= age <= limit or now >= session.closing:
+                return None
+        return session.opening
+
     async def _process_targets(self, timestamp: datetime, data: dict[str, dict[str, Any]]) -> None:
         pending = [
             intent
@@ -370,23 +411,41 @@ class LiveStrategyRuntime:
         if not pending or not self._temporal.allows_event(timestamp):
             return
         session = self._temporal.session_date(timestamp)
-        if any(intent.effective_session == session for intent in pending):
-            self._require_completed_batches()
-        for intent in pending:
-            if intent.effective_session > session:
-                continue
-            if intent.effective_session < session:
-                raise LiveIntentError(f"target {intent.intent_id!r} missed its effective session")
-            if intent.decision_time >= timestamp or intent.information_cutoff >= timestamp:
+        self._require_completed_batches()
+        missed = [intent for intent in pending if intent.effective_session < session]
+        due = [intent for intent in pending if intent.effective_session == session]
+        if missed:
+            self._expire_targets(missed, timestamp, "missed effective session")
+            if not due:
+                raise LiveIntentError(
+                    f"target {missed[0].intent_id!r} missed its effective session"
+                )
+        if not due:
+            return
+        opening = self._eligible_opening(timestamp, session)
+        if opening is None:
+            self._expire_targets(due, timestamp, "missing timely opening evidence")
+            raise LiveIntentError(f"target {due[0].intent_id!r} missed the eligible opening event")
+        for intent in due:
+            if intent.decision_time >= opening or intent.information_cutoff >= opening:
                 raise LiveIntentError(
                     f"target {intent.intent_id!r} decision and cutoff must precede opening"
                 )
-            children = await self._lower(intent, data)
+        positions = await self.broker.get_positions_async()
+        equity = await self.broker.get_account_value_async()
+        batches = [(intent, self._lower(intent, data, positions, equity)) for intent in due]
+        if self._eligible_opening(timestamp, session) is None:
+            self._expire_targets(due, timestamp, "opening expired during validation")
+            raise LiveIntentError("Opening expired during validation")
+        for intent, children in batches:
             if children:
+                self._children.update((child.child_intent_id, child) for child in children)
                 # Persist the batch before any order can reach the venue. A missing
                 # completion record leaves the acceptance of these children unknown.
                 self._persist()
             for child in children:
+                if self._eligible_opening(timestamp, session) is None:
+                    raise LiveIntentError("Opening expired during dispatch. Reconcile the batch.")
                 try:
                     order = await self._submit_child(child, data[child.asset])
                 except RiskLimitError as error:
@@ -402,13 +461,13 @@ class LiveStrategyRuntime:
             self._processed_targets.add(intent.intent_id)
             await self._reconcile(timestamp, target_intent_id=intent.intent_id)
 
-    async def _lower(
+    def _lower(
         self,
         intent: CanonicalTargetIntent,
         data: dict[str, dict[str, Any]],
+        positions: Mapping[str, Position],
+        equity: float,
     ) -> list[CanonicalChildOrderIntent]:
-        positions = await self.broker.get_positions_async()
-        equity = await self.broker.get_account_value_async()
         cost_rate = (
             self.policy.fee_bps
             + self.policy.slippage_bps
@@ -462,7 +521,6 @@ class LiveStrategyRuntime:
                 reason=intent.reason,
                 lifecycle_version=intent.lifecycle_version,
             )
-            self._children[child.child_intent_id] = child
             children.append(child)
         return children
 

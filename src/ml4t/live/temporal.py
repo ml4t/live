@@ -53,7 +53,7 @@ class _Schedule:
     openings: tuple[datetime, ...]
     starts: tuple[datetime, ...]
     ends: tuple[datetime, ...]
-    labels: frozenset[date]
+    by_label: dict[date, _Session]
 
 
 @lru_cache(maxsize=128)
@@ -80,7 +80,7 @@ def _schedule(calendar: str, year: int) -> _Schedule:
         tuple(session.opening for session in sessions),
         tuple(start for start, _ in intervals),
         tuple(end for _, end in intervals),
-        frozenset(session.label for session in sessions),
+        {session.label: session for session in sessions},
     )
 
 
@@ -126,7 +126,12 @@ class LiveCalendar:
         )
 
     def is_session(self, label: date) -> bool:
-        return self.calendar is None or label in _schedule(self.calendar, label.year).labels
+        return self.calendar is None or self.session(label) is not None
+
+    def session(self, label: date) -> _Session | None:
+        if self.calendar is None:
+            return None
+        return _schedule(self.calendar, label.year).by_label.get(label)
 
     def allows_event(self, timestamp: datetime) -> bool:
         if self.calendar is None:

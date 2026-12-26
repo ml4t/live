@@ -884,7 +884,7 @@ async def test_cme_overnight_target_has_the_same_session_and_observable_position
         "ES": {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1_000_000.0}
     }
     events = [
-        (datetime(2025, 7, 6, 23, 30, tzinfo=UTC), prices, {}),
+        (datetime(2025, 7, 6, 22, 0, tzinfo=UTC), prices, {}),
         (datetime(2025, 7, 7, 0, 30, tzinfo=UTC), prices, {}),
     ]
     initial = replace(
