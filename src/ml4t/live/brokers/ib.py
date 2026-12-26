@@ -1,15 +1,4 @@
-"""Interactive Brokers implementation using ib_async.
-
-This module provides async broker integration with Interactive Brokers API.
-TASK-011: Connection setup ✅
-TASK-012: Position sync ✅
-TASK-013: Order submission ✅
-TASK-014: Order status callbacks ✅
-TASK-015: Account queries ✅ (already implemented in TASK-011)
-TASK-016: Order cancellation ✅
-
-IB Integration Layer: COMPLETE ✅
-"""
+"""Interactive Brokers execution for USD stocks using ib_async."""
 
 import asyncio
 import logging
@@ -50,6 +39,7 @@ logger = logging.getLogger(__name__)
 # the snapshot bound is new, and is the one whose absence let a connect hang indefinitely.
 IB_CONNECT_HANDSHAKE_TIMEOUT = 15.0  # ib_async's own connectAsync timeout
 IB_CONNECT_TIMEOUT = 20.0  # outer bound, in case connectAsync does not honour its own
+IB_CONTRACT_TIMEOUT = 15.0  # Leave time inside the synchronous order timeout.
 IB_SNAPSHOT_TIMEOUT = 30.0  # positions and open orders, after the handshake succeeds
 
 IB_PENDING_ORDER_STATUSES = frozenset(
@@ -170,6 +160,8 @@ class IBBroker:
             RuntimeError: If connection fails
             asyncio.TimeoutError: If connection times out
         """
+        if self._connected and self._snapshot_error is not None:
+            await self.disconnect()
         if self._connected:
             logger.info("IBBroker: Already connected")
             return
@@ -214,6 +206,7 @@ class IBBroker:
             elif self._account not in accounts:
                 raise RuntimeError("Configured IB account is not managed")
 
+            self._contracts.clear()
             # Subscribe before sync so updates cannot be missed between the snapshot and stream.
             self.ib.orderStatusEvent += self._on_order_status
             self.ib.positionEvent += self._on_position
@@ -236,6 +229,7 @@ class IBBroker:
             # disconnects and records the snapshot as unavailable.
             await asyncio.wait_for(self._sync_positions(), timeout=IB_SNAPSHOT_TIMEOUT)
             await asyncio.wait_for(self._sync_orders(), timeout=IB_SNAPSHOT_TIMEOUT)
+            self._raise_snapshot_error()
         except Exception:
             if callbacks_registered:
                 try:
@@ -266,7 +260,7 @@ class IBBroker:
     @property
     def is_connected(self) -> bool:
         """Check if connected to IB."""
-        return self._connected and self.ib.isConnected()
+        return self._snapshot_error is None and self._connected and self.ib.isConnected()
 
     async def is_connected_async(self) -> bool:
         """Return current adapter and vendor connection state."""
@@ -309,6 +303,7 @@ class IBBroker:
         """
         # For sync access from worker thread, we copy under implicit lock
         # The asyncio.Lock is acquired in async methods below
+        self._raise_snapshot_error()
         return dict(self._positions)  # Shallow copy is atomic for small dicts
 
     @property
@@ -318,6 +313,7 @@ class IBBroker:
         Returns:
             List of pending Order objects
         """
+        self._raise_snapshot_error()
         return list(self._pending_orders.values())
 
     def get_position(self, asset: str) -> Position | None:
@@ -329,6 +325,7 @@ class IBBroker:
         Returns:
             Position object if exists, None otherwise
         """
+        self._raise_snapshot_error()
         return self._positions.get(asset.upper())
 
     async def get_positions_async(self) -> dict[str, Position]:
@@ -415,9 +412,8 @@ class IBBroker:
         TASK-013: Full order submission implementation with IB order tracking.
 
         Args:
-            asset: Asset symbol
-            quantity: Signed shares/contracts when side is omitted; positive unsigned
-                shares/contracts when side is provided
+            asset: USD stock symbol routed via SMART
+            quantity: Signed shares when side is omitted, positive shares otherwise
             side: BUY or SELL, inferred from signed quantity if omitted
             order_type: Market, limit, stop, or stop-limit
             limit_price: Limit price for limit orders
@@ -433,6 +429,7 @@ class IBBroker:
         if not self.is_connected:
             raise RuntimeError("Not connected to IB")
 
+        self._validate_order_options(kwargs)
         request = CanonicalOrderRequest.from_input(
             asset,
             quantity,
@@ -448,9 +445,6 @@ class IBBroker:
         order_type = request.order_type
         limit_price = request.limit_price
         stop_price = request.stop_price
-
-        # Get contract
-        contract = self._get_contract(asset)
 
         # Create IB order
         action = "BUY" if side == OrderSide.BUY else "SELL"
@@ -471,8 +465,15 @@ class IBBroker:
         if order_ref is not None:
             ib_order.orderRef = order_ref
 
-        # Submit atomically with lock
+        if self._account is not None:
+            ib_order.account = self._account
+
+        contract = await self._get_contract(asset)
+        # Recheck after qualification and lock acquisition in case a callback invalidated state.
         async with self._order_lock:
+            self._raise_snapshot_error()
+            if not self.is_connected or self._contracts.get(contract.symbol) is not contract:
+                raise RuntimeError("Disconnected during IB contract qualification")
             self._order_counter += 1
             order_id = f"ML4T-{self._order_counter}"
 
@@ -538,10 +539,16 @@ class IBBroker:
 
         # Find the trade in open trades and cancel
         for trade in self.ib.openTrades():
-            if trade.order.orderId == ib_order_id:
+            if trade.order.orderId != ib_order_id:
+                continue
+            pending = self._pending_orders.get(order_id)
+            if pending is None:
+                return False
+            if self._matches_order(trade, pending):
                 self.ib.cancelOrder(trade.order)
                 logger.info(f"IBBroker: Cancellation requested for order {order_id}")
                 return True
+            self._raise_snapshot_error()
 
         # Order not in open trades (possibly already filled or cancelled)
         logger.warning(f"IBBroker: Order {order_id} not found in open trades")
@@ -557,6 +564,8 @@ class IBBroker:
         **kwargs: Any,
     ) -> Order:
         """Replace a pending order via cancel-and-resubmit."""
+        self._raise_snapshot_error()
+        self._validate_order_options(kwargs)
         original = self._pending_orders.get(order_id)
         if original is None:
             raise RuntimeError(f"Order {order_id} not found in pending orders")
@@ -600,19 +609,75 @@ class IBBroker:
 
     # === Internal Methods ===
 
-    def _get_contract(self, asset: str) -> Contract:
-        """Get or create IB contract.
+    @staticmethod
+    def _validate_order_options(options: dict[str, Any]) -> None:
+        if options.keys() - {
+            "outsideRth",
+            "order_ref",
+            "reducing_risk",
+            "reason",
+            "intent_idempotency_key",
+            "target_intent_id",
+            "child_intent_id",
+            "opening_auction",
+        }:
+            raise ValueError(
+                "Unsupported IB order option. Only USD stock orders in the selected account "
+                "are supported. Use outsideRth or order_ref for broker options."
+            )
 
-        Args:
-            asset: Asset symbol
+    def _selected_account(self, account: str) -> bool:
+        if self._account is None:
+            return True
+        if not isinstance(account, str) or not account.strip():
+            raise ValueError("IB record has no account identity")
+        return account == self._account
 
-        Returns:
-            IB Contract object
-        """
-        asset = asset.upper()
-        if asset not in self._contracts:
-            self._contracts[asset] = Stock(asset, "SMART", "USD")
-        return self._contracts[asset]
+    def _matches_order(self, trade: IBTrade, order: Order) -> bool:
+        try:
+            if not self._selected_account(trade.order.account):
+                return False
+            if trade.contract.symbol != order.asset:
+                raise ValueError("Unexpected stock symbol")
+            self._stock_symbol(trade.contract)
+        except (AttributeError, ValueError) as error:
+            self._invalidate_snapshot("IB order update has invalid account or contract", error)
+            return False
+        return True
+
+    def _stock_symbol(self, contract: Contract) -> str:
+        symbol = contract.symbol.strip().upper()
+        if (
+            not symbol
+            or contract.secType != "STK"
+            or contract.currency != "USD"
+            or type(contract.conId) is not int
+            or contract.conId <= 0
+        ):
+            raise ValueError("Expected a qualified USD stock contract")
+        known = self._contracts.get(symbol)
+        if known is not None and known.conId != contract.conId:
+            raise ValueError("Conflicting IB contract IDs for one symbol")
+        if known is None:
+            self._contracts[symbol] = Stock(symbol, "SMART", "USD", conId=contract.conId)
+        return symbol
+
+    async def _get_contract(self, asset: str) -> Contract:
+        """Resolve each USD stock to one IB contract before sending an order."""
+        symbol = asset.strip().upper()
+        if symbol not in self._contracts:
+            matches = await asyncio.wait_for(
+                self.ib.qualifyContractsAsync(Stock(symbol, "SMART", "USD")),
+                timeout=IB_CONTRACT_TIMEOUT,
+            )
+            if (
+                len(matches) != 1
+                or not isinstance(matches[0], Contract)
+                or matches[0].symbol != symbol
+            ):
+                raise ValueError(f"Could not resolve a unique USD stock contract for {symbol}")
+            self._stock_symbol(matches[0])
+        return self._contracts[symbol]
 
     def _create_ib_order(
         self,
@@ -688,6 +753,8 @@ class IBBroker:
             # Order already processed or removed
             return
 
+        if not self._matches_order(trade, order):
+            return
         status_str = str(trade.orderStatus.status)
         try:
             filled_quantity = float(trade.orderStatus.filled or 0.0)
@@ -779,11 +846,16 @@ class IBBroker:
             position: IB Position object
         """
         try:
-            asset = str(position.contract.symbol).strip().upper()
+            if not self._selected_account(position.account):
+                return
+            asset = self._stock_symbol(position.contract)
             quantity = float(position.position)
             average_cost = float(position.avgCost or 0.0)
         except (AttributeError, TypeError, ValueError) as error:
-            self._invalidate_snapshot("IB position update is invalid", error)
+            self._invalidate_snapshot(
+                "Invalid IB position. Check account, USD stock contract ID and position values",
+                error,
+            )
             return
         if not asset or not math.isfinite(quantity):
             self._invalidate_snapshot("IB position update has invalid identity or quantity")
@@ -836,11 +908,21 @@ class IBBroker:
             raise RuntimeError("IB open-orders snapshot must be a list")
         candidate_orders: dict[str, Order] = {}
         candidate_map: dict[int, tuple[str, float]] = {}
+        order_counter = self._order_counter
         for trade in trades:
             if str(trade.orderStatus.status) in IB_PENDING_ORDER_STATUSES:
+                try:
+                    if not self._selected_account(trade.order.account):
+                        continue
+                    asset = self._stock_symbol(trade.contract)
+                except (AttributeError, ValueError) as error:
+                    self._invalidate_snapshot(
+                        "IB open order has invalid account or contract", error
+                    )
+                    raise RuntimeError("IB open order has invalid account or contract") from error
                 # Generate order ID for existing order
-                self._order_counter += 1
-                order_id = f"ML4T-{self._order_counter}"
+                order_counter += 1
+                order_id = f"ML4T-{order_counter}"
 
                 ib_order_type = str(getattr(trade.order, "orderType", "")).upper()
                 order_types = {
@@ -855,7 +937,6 @@ class IBBroker:
                 order_type = order_types[ib_order_type]
 
                 # Create our order object
-                asset = str(trade.contract.symbol).strip().upper()
                 quantity = float(trade.order.totalQuantity)
                 action = str(trade.order.action).upper()
                 limit_value = getattr(trade.order, "lmtPrice", None)
@@ -908,6 +989,7 @@ class IBBroker:
                 candidate_map[venue_id] = (order_id, time.time())
 
         async with self._order_lock:
+            self._order_counter = order_counter
             self._pending_orders = candidate_orders
             self._ib_order_map = candidate_map
 
@@ -918,5 +1000,4 @@ class IBBroker:
         if cause is not None:
             error.__cause__ = cause
         self._snapshot_error = error
-        self._connected = False
         logger.error("IBBroker: %s", message)

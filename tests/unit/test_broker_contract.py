@@ -326,6 +326,7 @@ async def test_alpaca_sync_failure_aborts_connection_without_empty_state(monkeyp
 
 def ib_update(order_id: int, status: str, filled: float, price: float = 0.0) -> MagicMock:
     update = MagicMock()
+    update.contract = SimpleNamespace(symbol="SPY", currency="USD", secType="STK", conId=1)
     update.order.orderId = order_id
     update.orderStatus.status = status
     update.orderStatus.filled = filled
@@ -462,7 +463,10 @@ async def test_invalid_ib_position_sync_is_atomic_and_marks_snapshot_unavailable
         AsyncMock(
             return_value=[
                 SimpleNamespace(
-                    contract=SimpleNamespace(symbol="AAPL"),
+                    account="DU1",
+                    contract=SimpleNamespace(
+                        symbol="AAPL", secType="STK", currency="USD", conId=123
+                    ),
                     position=1,
                     avgCost=float("nan"),
                 )

@@ -249,7 +249,7 @@ request is unsafe.
 | Broker | Asset Classes | Paper Trading | Live Trading | Best fit |
 | --- | --- | --- | --- | --- |
 | **Alpaca** | US equities, ETFs, Alpaca-supported crypto | Yes | Yes | fast setup, developer-friendly paper workflow |
-| **Interactive Brokers** | global equities, options, futures, multi-asset brokerage accounts | Yes | Yes | broader asset coverage and existing IBKR setups |
+| **Interactive Brokers** | USD stocks and ETFs | Yes | Yes | SMART stock routing in a single selected account |
 
 See [Brokers](user-guide/brokers.md) for connection details and usage patterns.
 
