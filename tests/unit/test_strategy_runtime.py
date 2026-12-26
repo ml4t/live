@@ -459,6 +459,48 @@ async def test_order_trace_keeps_risk_rejection_without_a_native_order(tmp_path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost_ack", [False, True])
+async def test_restart_never_replays_an_interrupted_opening_batch(tmp_path, lost_ack) -> None:
+    class OfflineBroker(RuntimeBroker):
+        async def submit_order_async(self, *args, **kwargs):
+            order = await super().submit_order_async(*args, **kwargs)
+            if lost_ack:
+                raise TimeoutError("lost acknowledgement")
+            return order
+
+    raw = OfflineBroker()
+    intent = replace(
+        target_intent(),
+        targets=(
+            AssetTarget("A", TargetMeasure.WEIGHT, 0.005),
+            AssetTarget("B", TargetMeasure.WEIGHT, 0.02),
+        ),
+    )
+    timestamp, data, context = bar(10)
+    quotes = {"A": data["SPY"], "B": data["SPY"]}
+
+    async def run():
+        safe = SafeBroker(raw, risk_config(tmp_path, shadow_mode=False, max_order_shares=10))
+        engine = LiveEngine(
+            InitialTargetStrategy(intent),
+            safe,
+            RuntimeFeed([(timestamp, quotes, context)]),
+            execution_policy=default_live_execution_policy(
+                opening_auction=ExecutionBehavior.CLIENT
+            ),
+        )
+        await engine.connect()
+        await engine.run()
+
+    with pytest.raises(TimeoutError if lost_ack else RiskLimitError):
+        await run()
+    assert [(o.asset, o.quantity) for o in raw.pending_orders] == [("A", 5)]
+    with pytest.raises(LiveIntentError, match="reconcile"):
+        await run()
+    assert raw.submit_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_recovery_preserves_target_pending_and_rule_state_without_duplicate_intent(
     tmp_path,
 ) -> None:

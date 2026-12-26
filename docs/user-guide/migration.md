@@ -63,6 +63,18 @@ after the opening event is rejected. Client opening execution uses the official 
 opening event. Broker-native opening execution requires the venue's declared opening-auction
 capability and submission before that event.
 
+Use `keep_cash` or `reject` for rounding residuals. Live rejects
+`largest_remainder` at registration. Backtest can allocate an extra share under
+that policy, so changing it requires checking the resulting quantities.
+
+Live saves the planned children before submitting an opening batch. If the
+process stops before it saves completion, a restart raises `LiveIntentError`.
+Preserve the state file and compare the target with the broker's working orders,
+fills and positions before resuming. An absent acknowledgement does not prove
+the order failed. Live cannot automatically resolve an interrupted batch.
+For interruptions on older versions, reconcile before upgrading because the
+old state may have no record of an attempted submission.
+
 ## Record Execution And Position Policies
 
 Outcome comparisons require the same versioned execution policy. Record the market fill phase,
