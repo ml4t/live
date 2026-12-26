@@ -133,7 +133,7 @@
   },
   "distribution": {
     "name": "ml4t-live",
-    "version": "0.2.0"
+    "version": "0.2.1.dev10+g2cf76f1.d20261226"
   },
   "entry_points": {
     "ml4t-live": "ml4t.live.cli.main:app"
@@ -323,7 +323,8 @@
         "shadow_portfolio",
         "execution_mode",
         "kill_switch_activated",
-        "kill_switch_reason"
+        "kill_switch_reason",
+        "unconfirmed_submission"
       ],
       "version": 1
     }
@@ -1903,6 +1904,11 @@
           "default": "''",
           "name": "kill_switch_reason",
           "type": "<class 'str'>"
+        },
+        {
+          "default": "None",
+          "name": "unconfirmed_submission",
+          "type": "dict[str, typing.Any] | None"
         }
       ],
       "defined_in": "ml4t.live.safety",
@@ -1941,7 +1947,7 @@
       ],
       "module": "ml4t.live",
       "name": "RiskState",
-      "signature": "(date: str, daily_loss: float = 0.0, orders_placed: int = 0, high_water_mark: float = 0.0, session_start_equity: float | None = None, persisted_positions: dict[str, float] = <factory>, persisted_pending_orders: list[dict[str, Any]] = <factory>, portable_strategy_state: dict[str, Any] = <factory>, replacement_gaps: dict[str, dict[str, Any]] = <factory>, shadow_portfolio: dict[str, Any] = <factory>, execution_mode: str | None = None, kill_switch_activated: bool = False, kill_switch_reason: str = '') -> None"
+      "signature": "(date: str, daily_loss: float = 0.0, orders_placed: int = 0, high_water_mark: float = 0.0, session_start_equity: float | None = None, persisted_positions: dict[str, float] = <factory>, persisted_pending_orders: list[dict[str, Any]] = <factory>, portable_strategy_state: dict[str, Any] = <factory>, replacement_gaps: dict[str, dict[str, Any]] = <factory>, shadow_portfolio: dict[str, Any] = <factory>, execution_mode: str | None = None, kill_switch_activated: bool = False, kill_switch_reason: str = '', unconfirmed_submission: dict[str, Any] | None = None) -> None"
     },
     {
       "bases": [
@@ -3013,6 +3019,13 @@
       "kind": "constant",
       "module": "ml4t.live.brokers.ib",
       "name": "IB_CONNECT_TIMEOUT"
+    },
+    {
+      "classification": "internal",
+      "defined_in": "ml4t.live.brokers.ib",
+      "kind": "constant",
+      "module": "ml4t.live.brokers.ib",
+      "name": "IB_CONTRACT_TIMEOUT"
     },
     {
       "classification": "internal",
@@ -5597,6 +5610,11 @@
           "default": "''",
           "name": "kill_switch_reason",
           "type": "<class 'str'>"
+        },
+        {
+          "default": "None",
+          "name": "unconfirmed_submission",
+          "type": "dict[str, typing.Any] | None"
         }
       ],
       "defined_in": "ml4t.live.safety",
@@ -5635,7 +5653,7 @@
       ],
       "module": "ml4t.live.safety",
       "name": "RiskState",
-      "signature": "(date: str, daily_loss: float = 0.0, orders_placed: int = 0, high_water_mark: float = 0.0, session_start_equity: float | None = None, persisted_positions: dict[str, float] = <factory>, persisted_pending_orders: list[dict[str, Any]] = <factory>, portable_strategy_state: dict[str, Any] = <factory>, replacement_gaps: dict[str, dict[str, Any]] = <factory>, shadow_portfolio: dict[str, Any] = <factory>, execution_mode: str | None = None, kill_switch_activated: bool = False, kill_switch_reason: str = '') -> None"
+      "signature": "(date: str, daily_loss: float = 0.0, orders_placed: int = 0, high_water_mark: float = 0.0, session_start_equity: float | None = None, persisted_positions: dict[str, float] = <factory>, persisted_pending_orders: list[dict[str, Any]] = <factory>, portable_strategy_state: dict[str, Any] = <factory>, replacement_gaps: dict[str, dict[str, Any]] = <factory>, shadow_portfolio: dict[str, Any] = <factory>, execution_mode: str | None = None, kill_switch_activated: bool = False, kill_switch_reason: str = '', unconfirmed_submission: dict[str, Any] | None = None) -> None"
     },
     {
       "bases": [
