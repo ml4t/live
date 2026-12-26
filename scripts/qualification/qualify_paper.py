@@ -453,19 +453,21 @@ def _raw_tagged_orders(provider: str, broker: Any, tags: set[str]) -> list[Any]:
     ]
 
 
+def _adapter_order_id(provider: str, broker: Any, match: Any) -> str | None:
+    if provider == "ib":
+        return broker._tracked_order_id(match)
+    mapping = broker._alpaca_order_map.get(str(match.id))
+    return str(mapping[0]) if mapping is not None else None
+
+
 def _adapter_id_for_tag(provider: str, broker: Any, tag: str) -> str:
     matches = _raw_tagged_orders(provider, broker, {tag})
     if len(matches) != 1:
         raise PaperQualificationError("qualification tag does not identify one working order")
-    if provider == "alpaca":
-        venue_id = str(matches[0].id)
-        mapping = broker._alpaca_order_map.get(venue_id)
-    else:
-        venue_id = int(matches[0].order.orderId)
-        mapping = broker._ib_order_map.get(venue_id)
-    if mapping is None:
+    adapter_id = _adapter_order_id(provider, broker, matches[0])
+    if adapter_id is None:
         raise PaperQualificationError("working qualification order is absent from adapter state")
-    return str(mapping[0])
+    return adapter_id
 
 
 async def _wait_for_tag_count(
@@ -569,12 +571,9 @@ async def _cleanup_tags(provider: str, broker: Any, tags: set[str]) -> bool:
         if not matches:
             return True
         for match in matches:
-            if provider == "alpaca":
-                mapping = broker._alpaca_order_map.get(str(match.id))
-            else:
-                mapping = broker._ib_order_map.get(int(match.order.orderId))
-            if mapping is not None:
-                await broker.cancel_order_async(str(mapping[0]))
+            adapter_id = _adapter_order_id(provider, broker, match)
+            if adapter_id is not None:
+                await broker.cancel_order_async(adapter_id)
         try:
             await _wait_for_tag_count(provider, broker, tags, 0, timeout=15.0)
             return True

@@ -4,7 +4,6 @@ import asyncio
 import logging
 import math
 import re
-import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -33,6 +32,9 @@ from ml4t.live.orders import CanonicalOrderRequest
 from ml4t.live.persistence import redact_sensitive
 
 logger = logging.getLogger(__name__)
+
+# ib_async keys API orders by client and number, manual TWS orders by permanent ID.
+OrderKey = tuple[int, int] | int
 
 # Every await in connect() is bounded, and these name the bounds rather than leaving them
 # as literals at the call sites. The handshake pair keeps the values it has always used;
@@ -134,7 +136,7 @@ class IBBroker:
 
         # Order tracking
         self._order_counter = 0
-        self._ib_order_map: dict[int, tuple[str, float]] = {}  # IB orderId -> (our_id, timestamp)
+        self._ib_order_map: dict[OrderKey, tuple[str, int]] = {}
         self._snapshot_error: RuntimeError | None = None
 
         # Contract cache
@@ -506,9 +508,12 @@ class IBBroker:
                 created_at=datetime.now(UTC),
             )
 
-            # Track order
+            key, permanent = self._order_identity(trade)
+            if key in self._ib_order_map and self._ib_order_map[key][0] in self._pending_orders:
+                self._invalidate_snapshot("IB submission reused an active order identity")
+                self._raise_snapshot_error()
             self._pending_orders[order_id] = order
-            self._ib_order_map[trade.order.orderId] = (order_id, time.time())
+            self._ib_order_map[key] = (order_id, permanent)
 
         logger.info(f"IBBroker: Order {order_id} submitted: {side.value} {quantity} {asset}")
         return order
@@ -518,9 +523,8 @@ class IBBroker:
 
         TASK-016: Full order cancellation implementation.
 
-        This method finds the IB order ID from our tracking map and cancels
-        the order via the IB API. Handles edge cases like order not found
-        or order already filled.
+        Only a positive order number owned by this client can be cancelled.
+        The provider accepts a number without the account or permanent ID.
 
         Args:
             order_id: Order ID to cancel (e.g., 'ML4T-1')
@@ -532,32 +536,22 @@ class IBBroker:
             The actual cancellation is confirmed via _on_order_status callback
             when IB sends the 'Cancelled' status update.
         """
-        # Find IB order ID from our tracking map
-        ib_order_id = None
-        for ib_id, (our_id, _) in self._ib_order_map.items():
-            if our_id == order_id:
-                ib_order_id = ib_id
-                break
-
-        if ib_order_id is None:
-            logger.warning(f"IBBroker: Order {order_id} not found in tracking map")
+        self._raise_snapshot_error()
+        pending = self._pending_orders.get(order_id)
+        if pending is None:
             return False
 
-        # Find the trade in open trades and cancel
+        # The wire request carries only the order number on this client connection.
         for trade in self.ib.openTrades():
-            if trade.order.orderId != ib_order_id:
+            if self._tracked_order_id(trade) != order_id:
                 continue
-            pending = self._pending_orders.get(order_id)
-            if pending is None:
+            if trade.order.clientId != self._client_id or trade.order.orderId <= 0:
                 return False
             if self._matches_order(trade, pending):
                 self.ib.cancelOrder(trade.order)
                 logger.info(f"IBBroker: Cancellation requested for order {order_id}")
                 return True
             self._raise_snapshot_error()
-
-        # Order not in open trades (possibly already filled or cancelled)
-        logger.warning(f"IBBroker: Order {order_id} not found in open trades")
         return False
 
     async def replace_order_async(
@@ -638,6 +632,40 @@ class IBBroker:
         if not isinstance(account, str) or not account.strip():
             raise ValueError("IB record has no account identity")
         return account == self._account
+
+    def _order_identity(self, trade: IBTrade) -> tuple[OrderKey, int]:
+        client = trade.order.clientId
+        number = trade.order.orderId
+        permanent = trade.order.permId
+        reported = trade.orderStatus.permId
+        if (
+            any(type(value) is not int for value in (client, number, permanent, reported))
+            or client < 0
+            or min(permanent, reported) < 0
+            or (permanent and reported and permanent != reported)
+            or (number <= 0 and not (permanent or reported))
+        ):
+            self._invalidate_snapshot("IB order identity is missing or inconsistent")
+            self._raise_snapshot_error()
+        permanent = permanent or reported
+        return ((client, number) if number > 0 else permanent), permanent
+
+    def _tracked_order_id(self, trade: IBTrade) -> str | None:
+        if not self._selected_account(trade.order.account):
+            return None
+        return self._lookup_order(*self._order_identity(trade))
+
+    def _lookup_order(self, key: OrderKey, permanent: int) -> str | None:
+        entry = self._ib_order_map.get(key)
+        if entry is None:
+            return None
+        order_id, known = entry
+        if known and permanent and known != permanent:
+            self._invalidate_snapshot("IB order identity changed after acknowledgement")
+            self._raise_snapshot_error()
+        if permanent and not known:
+            self._ib_order_map[key] = (order_id, permanent)
+        return order_id
 
     def _matches_order(self, trade: IBTrade, order: Order) -> bool:
         try:
@@ -747,13 +775,16 @@ class IBBroker:
         Args:
             trade: IB Trade object containing order and status information
         """
-        ib_order_id = trade.order.orderId
-        entry = self._ib_order_map.get(ib_order_id)
-        if not entry:
-            # Order not tracked by us (possibly from another client)
+        try:
+            if not self._selected_account(trade.order.account):
+                return
+            ib_order_id, permanent = self._order_identity(trade)
+            order_id = self._lookup_order(ib_order_id, permanent)
+        except (ValueError, AttributeError, RuntimeError) as error:
+            self._invalidate_snapshot("Invalid IB order identity", error)
             return
-
-        order_id, _ = entry
+        if order_id is None:
+            return
         order = self._pending_orders.get(order_id)
         if not order:
             # Order already processed or removed
@@ -803,8 +834,10 @@ class IBBroker:
 
             # Memory leak fix: schedule cleanup of _ib_order_map entry after 1 hour
             # We delay cleanup to allow time for any late callbacks or queries
-            def cleanup_ib_order(oid: int = ib_order_id) -> None:
-                self._ib_order_map.pop(oid, None)
+            def cleanup_ib_order() -> None:
+                entry = self._ib_order_map.get(ib_order_id)
+                if entry and entry[0] == order_id:
+                    self._ib_order_map.pop(ib_order_id)
 
             try:
                 loop = asyncio.get_running_loop()
@@ -913,7 +946,8 @@ class IBBroker:
         if not isinstance(trades, list):
             raise RuntimeError("IB open-orders snapshot must be a list")
         candidate_orders: dict[str, Order] = {}
-        candidate_map: dict[int, tuple[str, float]] = {}
+        candidate_map: dict[OrderKey, tuple[str, int]] = {}
+        permanent_ids: set[int] = set()
         order_counter = self._order_counter
         for trade in trades:
             if str(trade.orderStatus.status) in IB_PENDING_ORDER_STATUSES:
@@ -959,7 +993,14 @@ class IBBroker:
                     and stop_value is not None
                     else None
                 )
-                venue_id = int(trade.order.orderId)
+                venue_id, permanent = self._order_identity(trade)
+                if venue_id in candidate_map or (permanent and permanent in permanent_ids):
+                    self._invalidate_snapshot("Duplicate IB order identity")
+                    self._raise_snapshot_error()
+                if permanent:
+                    permanent_ids.add(permanent)
+                filled = float(trade.orderStatus.filled)
+                price = float(trade.orderStatus.avgFillPrice)
                 if (
                     not asset
                     or action not in ("BUY", "SELL")
@@ -978,7 +1019,8 @@ class IBBroker:
                         stop_price is not None
                         and (not math.isfinite(stop_price) or stop_price <= 0)
                     )
-                    or venue_id in candidate_map
+                    or not 0 <= filled <= quantity
+                    or (filled and (not math.isfinite(price) or price <= 0))
                 ):
                     raise RuntimeError("IB open-orders snapshot contains an invalid order")
                 candidate_orders[order_id] = Order(
@@ -992,7 +1034,10 @@ class IBBroker:
                     status=OrderStatus.PENDING,
                     created_at=datetime.now(UTC),
                 )
-                candidate_map[venue_id] = (order_id, time.time())
+                if filled:
+                    candidate_orders[order_id].filled_quantity = filled
+                    candidate_orders[order_id].filled_price = price
+                candidate_map[venue_id] = (order_id, permanent)
 
         async with self._order_lock:
             self._order_counter = order_counter
