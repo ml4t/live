@@ -340,15 +340,40 @@ def _vendor_snapshot(
             ] += 1
         return positions, orders
 
-    raw_positions = broker.ib.positions()
-    positions = {
-        str(position.contract.symbol).strip().upper(): _number(position.position)
-        for position in raw_positions
-        if _number(position.position) != 0
-    }
+    identities: dict[str, int] = {}
+
+    def stock_key(contract: Any) -> str:
+        symbol = contract.symbol.strip().upper()
+        if (
+            not symbol
+            or contract.secType != "STK"
+            or contract.currency != "USD"
+            or type(contract.conId) is not int
+            or contract.conId <= 0
+            or identities.setdefault(symbol, contract.conId) != contract.conId
+        ):
+            raise PaperQualificationError("Unsupported or ambiguous IB contract")
+        return symbol
+
+    positions = {}
+    for position in broker.ib.positions():
+        if not position.account:
+            raise PaperQualificationError("Missing IB position account")
+        if position.account != broker._account:
+            continue
+        symbol = stock_key(position.contract)
+        if symbol in positions:
+            raise PaperQualificationError("Duplicate IB position contract")
+        quantity = _number(position.position)
+        if quantity:
+            positions[symbol] = quantity
     orders = Counter()
     for trade in broker.ib.openTrades():
         if str(trade.orderStatus.status) not in _pending_ib_statuses():
+            continue
+        if not trade.order.account:
+            raise PaperQualificationError("Missing IB order account")
+        if trade.order.account != broker._account:
             continue
         limit_price = getattr(trade.order, "lmtPrice", None)
         stop_price = getattr(trade.order, "auxPrice", None)
@@ -373,7 +398,7 @@ def _vendor_snapshot(
         normalized_type = normalized_types[ib_type]
         orders[
             (
-                str(trade.contract.symbol).strip().upper(),
+                stock_key(trade.contract),
                 _number(trade.order.totalQuantity),
                 str(trade.order.action).lower(),
                 normalized_type,
@@ -422,7 +447,8 @@ def _raw_tagged_orders(provider: str, broker: Any, tags: set[str]) -> list[Any]:
     return [
         trade
         for trade in broker.ib.openTrades()
-        if str(getattr(trade.order, "orderRef", "")) in tags
+        if trade.order.account == broker._account
+        and str(getattr(trade.order, "orderRef", "")) in tags
         and str(trade.orderStatus.status) in _pending_ib_statuses()
     ]
 

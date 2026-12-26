@@ -13,7 +13,7 @@ adapter's declared execution capabilities before the runtime can use it.
 
 | Broker | Best for | Notes |
 | --- | --- | --- |
-| `IBBroker` | global multi-asset workflows, professional routing, established IBKR accounts | requires TWS or IB Gateway and operational familiarity |
+| `IBBroker` | USD stocks and ETFs on SMART | requires TWS or IB Gateway and operational familiarity |
 | `AlpacaBroker` | fast setup for US equities, ETFs, and Alpaca-supported crypto | strong paper-trading path and simpler API surface |
 
 ## Broker Model
@@ -24,6 +24,16 @@ The raw broker implementations are asynchronous and satisfy `AsyncBrokerProtocol
 - Infrastructure code uses async methods such as `await broker.get_cash_async()`
 
 ## Interactive Brokers
+
+Use a dedicated account holding only USD stocks or ETFs. Select it explicitly
+when you manage multiple accounts. The adapter resolves new symbols as USD stocks
+on SMART before submission. A ticker always means a stock here, even when a futures
+root shares that ticker. Never pass an option symbol or a futures root to this adapter.
+
+Positions and working orders from other accounts are excluded. A different security
+type, foreign currency or conflicting contract ID in the selected account stops
+reconciliation and blocks submissions. Check the account in TWS before reconnecting.
+The adapter cannot trade futures or options.
 
 ```python
 from ml4t.live import IBBroker
@@ -44,6 +54,8 @@ await broker.connect()
 - `7496` is the usual TWS live port
 - `4002` and `4001` are the usual paper/live IB Gateway ports
 - TWS or IB Gateway must be running with API access enabled before you connect
+- The adapter accepts `order_ref` and `outsideRth` as broker options. It rejects unsupported
+  options, including account or contract overrides, before sending an order.
 - Submitted orders use `DAY` time in force so TWS presets do not change their duration.
 
 ## Alpaca
