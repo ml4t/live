@@ -131,7 +131,19 @@ original configuration and reconcile any open orders before changing these value
 Bound targets use shared sizing for lot increments, current holdings and
 `largest_remainder` on eligible long-only weight targets. A positive `fee_bps`
 reserves costs and debits shadow cash on each opening fill. Other execution
-cost assumptions must be zero. IB fills and fees remain venue outcomes.
+cost assumptions and latency must be zero. Restart with the same execution
+policy. IB fills and fees remain venue outcomes.
+
+For a bound shadow target, set `liquidity_fraction` below one to cap each
+opening fill at a fraction of the quoted size. This requires unit increments
+and an event-time quote at the exchange open. Supply the observed `ask_size`
+for purchases and `bid_size` for sales. A daily bar or total volume cannot
+establish opening liquidity. Missing or invalid sizes block the entire batch.
+Live rounds down to whole shares and cancels any remainder, including the
+whole order at zero size. Only filled shares incur commission. If
+`allow_partial_fills=False`, insufficient size blocks the entire batch.
+For IB use `liquidity_fraction=1` and `allow_partial_fills=True` because the
+venue controls how much fills.
 
 Live requires opening prices for the whole portfolio and no outstanding orders
 before it sends a child. It checks risk limits, gross stock exposure against

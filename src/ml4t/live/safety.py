@@ -1411,8 +1411,9 @@ class SafeBroker:
             raise ValueError("Opening fees come from the registered target policy")
         target_id = kwargs.get("target_intent_id")
         targets = self._state.portable_strategy_state.get("bound_targets", {})
+        target = targets.get(target_id, {})
         fee_bps = RiskState._non_negative_number(
-            targets.get(target_id, {}).get("fee_bps", 0.0), "fee_bps"
+            target.get("policy", {}).get("fee_bps", 0.0), "fee_bps"
         )
         replacement_for = kwargs.pop("_replacement_for", None)
         request = CanonicalOrderRequest.from_input(
@@ -1432,6 +1433,13 @@ class SafeBroker:
         order_type = request.order_type
         limit_price = request.limit_price
         stop_price = request.stop_price
+        fill = quantity
+        if target and target["policy"]["liquidity_fraction"] < 1:
+            fill = RiskState._non_negative_number(
+                target["opening_fills"].get(kwargs.get("child_intent_id")), "opening fill"
+            )
+            if fill > quantity:
+                raise ValueError("Opening fill exceeds order quantity")
         state_before = deepcopy(self._state)
         config_kill_before = self.config.kill_switch_enabled
 
@@ -1487,7 +1495,9 @@ class SafeBroker:
 
         # === Shadow Mode ===
         if self.config.shadow_mode:
-            # Create filled order
+            cancelled = quantity - fill
+            fill_value = fill * price
+            now = datetime.now(UTC)
             order = Order(
                 asset=asset,
                 side=side,
@@ -1496,31 +1506,33 @@ class SafeBroker:
                 limit_price=limit_price,
                 stop_price=stop_price,
                 order_id=self._new_shadow_order_id("SHADOW"),
-                status=OrderStatus.FILLED,
-                filled_quantity=quantity,
-                filled_price=price,
-                commission_paid=order_value * fee_bps / 10_000,
-                created_at=datetime.now(UTC),
-                filled_at=datetime.now(UTC),
+                status=OrderStatus.CANCELLED if cancelled else OrderStatus.FILLED,
+                filled_quantity=fill,
+                filled_price=price if fill else None,
+                commission_paid=fill_value * fee_bps / 10_000,
+                created_at=now,
+                filled_at=now if fill else None,
+                cancelled_at=now if cancelled else None,
+                cancellation_reason="Opening auction ended" if cancelled else None,
                 target_intent_id=kwargs.get("target_intent_id"),
                 child_intent_id=kwargs.get("child_intent_id"),
                 intent_idempotency_key=kwargs.get("intent_idempotency_key"),
             )
 
-            # CRITICAL: Update VirtualPortfolio (fixes infinite buy loop)
-            self._virtual_portfolio.process_fill(order)
+            if fill:
+                self._virtual_portfolio.process_fill(order)
 
             logger.info(
-                f"SHADOW: {side.value} {quantity} {asset} @ ${price:.2f} "
-                f"(value: ${order_value:,.0f})"
+                f"SHADOW: {side.value} {fill} {asset} @ ${price:.2f} (value: ${fill_value:,.0f})"
             )
 
             try:
                 self._commit_accepted_order(request)
                 self.record_event(
-                    "shadow_order_filled",
+                    "shadow_order_filled" if fill else "shadow_order_cancelled",
                     **self._order_event_payload(order),
-                    order_value=order_value,
+                    order_value=fill_value,
+                    cancelled_quantity=cancelled,
                     commission=order.commission_paid,
                 )
             except PersistenceSafetyError as error:

@@ -1288,17 +1288,17 @@ def _target_broker(tmp_path, *entries, ib=None, **limits):
     )
 
 
-def _target_runtime(safe, fee_bps=0):
+def _target_runtime(safe, fee_bps=0, semantics=TimestampSemantics.EVENT_TIME, **policy_changes):
     from ml4t.live import LiveStrategyRuntime
 
     runtime = LiveStrategyRuntime(
         safe,
-        replace(policy(), fee_bps=fee_bps),
+        replace(policy(), fee_bps=fee_bps, **policy_changes),
         policy().lifecycle_version,
         feed_spec=FeedSpec(
             time_contract_version=2,
             calendar="NYSE",
-            timestamp_semantics=TimestampSemantics.EVENT_TIME,
+            timestamp_semantics=semantics,
         ),
     )
     runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
@@ -1768,4 +1768,172 @@ async def test_outside_holding_is_checked_before_opening_effects(tmp_path, terms
         await runtime.process_market_event(timestamp, data, ctx)
     assert (tmp_path / "bound.json").read_bytes() == before
     assert safe.positions["QQQ"].current_price == 100 and not runtime.children
+    safe.close_persistence()
+
+
+async def test_shadow_opg_cancels_remainder_without_recharging_on_restart(tmp_path, terms):
+    from ml4t.live import LiveIntentError
+
+    second = replace(terms, asset="QQQ", instrument_id="us-qqq")
+    bound = _bound_portfolio((terms, 0.2002), (second, 0.1001))
+    safe = _target_broker(tmp_path, terms, second)
+    runtime = _target_runtime(safe, fee_bps=10, liquidity_fraction=0.1)
+    runtime.register_target_intent(bound)
+    timestamp, data, ctx = market_events()[0]
+    data["SPY"]["ask_size"] = 800
+    data["QQQ"] = {"open": 200, "close": 200, "ask_size": 1000}
+    await runtime.process_market_event(timestamp, data, ctx)
+    actual = {
+        r.child_intent_id: (
+            r.requested_quantity,
+            r.filled_quantity,
+            r.remaining_quantity,
+            r.outcome.value,
+        )
+        for r in runtime.reconciliations
+    }
+    assert actual == {
+        "initial-portfolio:SPY": (200, 80, 120, "partial"),
+        "initial-portfolio:QQQ": (50, 50, 0, "full"),
+    }
+    assert {a: p.quantity for a, p in safe.positions.items()} == {"SPY": 80, "QQQ": 50}
+    assert await safe.get_cash_async() == 81982
+    assert not safe.pending_orders
+    safe.close_persistence()
+    journal = tmp_path / "bound-journal.jsonl"
+    before = journal.read_bytes()
+    fills = [
+        json.loads(row)["payload"]
+        for row in before.splitlines()
+        if json.loads(row)["event"] == "shadow_order_filled"
+    ]
+    spy = next(f for f in fills if f["asset"] == "SPY")
+    assert (spy["filled_quantity"], spy["cancelled_quantity"], spy["order_value"]) == (
+        80,
+        120,
+        8000,
+    )
+    assert sum(f["commission"] for f in fills) == 18
+    safe = _target_broker(tmp_path, terms, second)
+    with pytest.raises(LiveIntentError, match="policy"):
+        _target_runtime(safe, fee_bps=10)
+    resumed = _target_runtime(safe, fee_bps=10, liquidity_fraction=0.1)
+    resumed.register_target_intent(bound)
+    await resumed.process_market_event(timestamp, data, ctx)
+    assert resumed.reconciliations == runtime.reconciliations
+    assert await safe.get_cash_async() == 81982
+    assert safe.positions["SPY"].quantity == 80
+    assert journal.read_bytes() == before
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize(
+    "weight,quote,expected",
+    [(0.1, {"ask_size": 100}, 10), (-0.1, {"bid_size": 50}, -5), (0.1, {"ask_size": 0}, 0)],
+)
+async def test_shadow_opg_uses_available_size_by_side(tmp_path, terms, weight, quote, expected):
+    safe = _target_broker(tmp_path, terms)
+    runtime = _target_runtime(safe, liquidity_fraction=0.1)
+    runtime.register_target_intent(_bound_portfolio((terms, weight)))
+    timestamp, data, ctx = market_events()[0]
+    data["SPY"].update(**quote)
+    await runtime.process_market_event(timestamp, data, ctx)
+    (record,) = runtime.reconciliations
+    assert (record.requested_quantity, record.filled_quantity) == (100, abs(expected))
+    assert record.outcome.value == ("partial" if expected else "cancelled")
+    assert await safe.get_cash_async() == 100000 - 100 * expected
+    if expected:
+        assert safe.positions["SPY"].quantity == expected
+    else:
+        assert not safe.positions
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize("size", [100, None, float("nan"), -1])
+async def test_shadow_opg_ineligible_second_leg_blocks_whole_batch(tmp_path, terms, size):
+    second = replace(terms, asset="ZZZ", instrument_id="us-zzz")
+    safe = _target_broker(tmp_path, terms, second)
+    runtime = _target_runtime(safe, liquidity_fraction=0.1, allow_partial_fills=False)
+    runtime.register_target_intent(_bound_portfolio((terms, 0.1), (second, 0.1)))
+    timestamp, data, ctx = market_events()[0]
+    data["SPY"]["ask_size"] = 5000
+    data["ZZZ"] = data["SPY"] | {"ask_size": size}
+    before = (tmp_path / "bound.json").read_bytes()
+    with pytest.raises(ValueError, match="opening size|partial opening"):
+        await runtime.process_market_event(timestamp, data, ctx)
+    assert not runtime.children and not safe.positions
+    assert (tmp_path / "bound.json").read_bytes() == before
+    assert not (tmp_path / "bound-journal.jsonl").exists()
+    safe.close_persistence()
+
+
+def test_ib_rejects_simulated_opg_participation_before_admission(tmp_path, terms, offline_ib):
+    ib, place = offline_ib()
+    safe = _target_broker(tmp_path, terms, ib=ib)
+    runtime = _target_runtime(safe, liquidity_fraction=0.1)
+    with pytest.raises(ValueError, match="participation"):
+        runtime.register_target_intent(_bound_portfolio((terms, 0.1)))
+    assert not runtime.targets and not safe.load_portable_strategy_state()
+    place.assert_not_called()
+    safe.close_persistence()
+
+
+def test_shadow_opg_never_uses_full_session_volume_at_open(tmp_path, terms):
+    safe = _target_broker(tmp_path, terms)
+    runtime = _target_runtime(
+        safe, semantics=TimestampSemantics.SESSION_LABEL, liquidity_fraction=0.1
+    )
+    with pytest.raises(UnsupportedLiveCapabilityError, match="event time"):
+        runtime.register_target_intent(_bound_portfolio((terms, 0.1)))
+    assert not runtime.targets and not safe.load_portable_strategy_state()
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize("fault", ["missing", "inconsistent", "extra"])
+async def test_shadow_opg_incomplete_fill_record_blocks_restart(tmp_path, terms, fault):
+    from ml4t.live import CorruptStateError
+
+    safe = _target_broker(tmp_path, terms)
+    runtime = _target_runtime(safe, liquidity_fraction=0.1)
+    runtime.register_target_intent(_bound_portfolio((terms, 0.1)))
+    timestamp, data, ctx = market_events()[0]
+    data["SPY"]["ask_size"] = 100
+    await runtime.process_market_event(timestamp, data, ctx)
+    state = safe.load_portable_strategy_state()
+    record = state["bound_targets"]["initial-portfolio"]
+    if fault == "missing":
+        del record["opening_fills"]
+    elif fault == "extra":
+        record["opening_fills"]["unexpected"] = 10
+    else:
+        record["opening_fills"]["initial-portfolio:SPY"] = 20
+    safe.save_portable_strategy_state(state)
+    safe.close_persistence()
+    before = (tmp_path / "bound.json").read_bytes()
+    with pytest.raises(CorruptStateError, match="fill"):
+        _target_broker(tmp_path, terms)
+    assert (tmp_path / "bound.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("weight", [0.1, -0.1])
+async def test_shadow_opg_never_substitutes_bar_volume_or_wrong_side(tmp_path, terms, weight):
+    safe = _target_broker(tmp_path, terms)
+    runtime = _target_runtime(safe, liquidity_fraction=0.1)
+    runtime.register_target_intent(_bound_portfolio((terms, weight)))
+    timestamp, data, ctx = market_events()[0]
+    data["SPY"]["bid_size" if weight > 0 else "ask_size"] = 1000
+    with pytest.raises(ValueError, match="opening size"):
+        await runtime.process_market_event(timestamp, data, ctx)
+    assert not runtime.children and not safe.positions
+    assert not (tmp_path / "bound-journal.jsonl").exists()
+    safe.close_persistence()
+
+
+def test_shadow_opg_participation_cannot_split_a_lot(tmp_path, terms):
+    lot = replace(terms, quantity_increment=5)
+    safe = _target_broker(tmp_path, lot)
+    runtime = _target_runtime(safe, liquidity_fraction=0.1)
+    with pytest.raises(ValueError, match="unit increments"):
+        runtime.register_target_intent(_bound_portfolio((lot, 0.1)))
+    assert not runtime.targets and not safe.load_portable_strategy_state()
     safe.close_persistence()
