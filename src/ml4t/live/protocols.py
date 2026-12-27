@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+import ml4t.specs as specs
 from ml4t.backtest import IntentReconciliation
 from ml4t.backtest.types import Order, OrderSide, OrderType, Position
 from ml4t.specs import (
@@ -183,7 +184,7 @@ class BrokerProtocol(Protocol):
 
     def register_target_intent(
         self,
-        intent: CanonicalTargetIntent,
+        intent: CanonicalTargetIntent | specs.BoundTargetIntent,
         *,
         position_rules: PositionRule | None = None,
     ) -> CanonicalTargetIntent:

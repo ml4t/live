@@ -22,6 +22,7 @@ PORTABLE_STRATEGY_STATE_SCHEMA_VERSION = 1
 _PORTABLE_FIELDS = {
     "schema_version",
     "targets",
+    "bound_targets",
     "children",
     "order_by_child",
     "processed_targets",
@@ -110,6 +111,8 @@ def _migrate_portable_strategy_state(
         "rule_exit_filled": _number_mapping(value, "rule_exit_filled"),
         "target_rule_filled": _number_mapping(value, "target_rule_filled"),
     }
+    if "bound_targets" in value:
+        result["bound_targets"] = _mapping(value, "bound_targets")
     return result
 
 

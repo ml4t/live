@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import time
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import ml4t.specs as specs
 from ml4t.backtest.types import Order, OrderSide, OrderStatus, OrderType, Position
 from ml4t.specs import ExecutionCapability
 
@@ -42,6 +44,7 @@ from .persistence import (
 )
 from .protocols import AsyncBrokerProtocol
 from .state_migration import migrate_portable_strategy_state
+from .targets import _TargetCatalog
 
 logger = logging.getLogger(__name__)
 
@@ -664,6 +667,7 @@ class VirtualPortfolio:
         fill_qty = order.filled_quantity
         fill_price = order.filled_price
         transaction_value = fill_qty * fill_price
+        self._cash -= order.commission_paid
 
         # Cash impact
         if order.side == OrderSide.BUY:
@@ -820,16 +824,24 @@ class SafeBroker:
         engine = LiveEngine(strategy, safe, feed)
     """
 
-    def __init__(self, broker: AsyncBrokerProtocol, config: LiveRiskConfig) -> None:
+    def __init__(
+        self,
+        broker: AsyncBrokerProtocol,
+        config: LiveRiskConfig,
+        *,
+        instrument_catalog: "Mapping[str, specs.InstrumentBinding] | None" = None,
+    ) -> None:
         """Initialize SafeBroker.
 
         Args:
             broker: Async broker implementation (IBBroker, AlpacaBroker, etc.)
             config: Risk configuration
+            instrument_catalog: Independently verified terms by symbol for bound targets.
         """
         self.execution_mode = config.require_execution_mode()
         self._broker = broker
         self.config = config
+        self._target_catalog = _TargetCatalog(instrument_catalog, broker, config.shadow_mode)
         self._state_store = SecureStateStore(config.state_file)
         self._state_generation = 0
         self._state_error: PersistenceSafetyError | None = None
@@ -840,6 +852,7 @@ class SafeBroker:
 
         try:
             self._state = self._load_state()
+            self._target_catalog.restore(self._state.portable_strategy_state)
             if (
                 self._state.execution_mode is not None
                 and self._state.execution_mode != self.execution_mode.value
@@ -1394,6 +1407,13 @@ class SafeBroker:
         **kwargs: Any,
     ) -> Order:
         self._require_confirmed_submission()
+        if "_target_fee_bps" in kwargs:
+            raise ValueError("Opening fees come from the registered target policy")
+        target_id = kwargs.get("target_intent_id")
+        targets = self._state.portable_strategy_state.get("bound_targets", {})
+        fee_bps = RiskState._non_negative_number(
+            targets.get(target_id, {}).get("fee_bps", 0.0), "fee_bps"
+        )
         replacement_for = kwargs.pop("_replacement_for", None)
         request = CanonicalOrderRequest.from_input(
             asset,
@@ -1479,6 +1499,7 @@ class SafeBroker:
                 status=OrderStatus.FILLED,
                 filled_quantity=quantity,
                 filled_price=price,
+                commission_paid=order_value * fee_bps / 10_000,
                 created_at=datetime.now(UTC),
                 filled_at=datetime.now(UTC),
                 target_intent_id=kwargs.get("target_intent_id"),
@@ -1500,6 +1521,7 @@ class SafeBroker:
                     "shadow_order_filled",
                     **self._order_event_payload(order),
                     order_value=order_value,
+                    commission=order.commission_paid,
                 )
             except PersistenceSafetyError as error:
                 raise AcceptedOrderPersistenceError(
@@ -1841,7 +1863,7 @@ class SafeBroker:
                     f"Duplicate order blocked: {asset} {quantity} (same order {now - t:.1f}s ago)"
                 )
 
-    def _check_rate_limit(self) -> None:
+    def _check_rate_limit(self, count: int = 1) -> None:
         """Check order rate limit.
 
         Raises:
@@ -1852,7 +1874,7 @@ class SafeBroker:
         if limit is None:
             return
         active = [ts for ts in self._order_timestamps if now - ts < 60]
-        if len(active) >= limit:
+        if len(active) + count > limit:
             raise RiskLimitError(f"Rate limit: {limit}/min exceeded")
 
     def _check_order_limits(self, quantity: float, value: float) -> None:
@@ -1928,6 +1950,20 @@ class SafeBroker:
             )
         )
 
+        self._check_projected_limits(
+            projected_value,
+            projected_quantity_at_risk,
+            total_exposure,
+            len(occupied_assets) + int(asset not in occupied_assets),
+        )
+
+    def _check_projected_limits(
+        self,
+        projected_value: float,
+        projected_quantity_at_risk: float,
+        total_exposure: float,
+        count: int,
+    ) -> None:
         if (
             self.config.max_position_value is not None
             and projected_value > self.config.max_position_value
@@ -1957,12 +1993,77 @@ class SafeBroker:
             )
 
         # Max positions
-        if (
-            self.config.max_positions is not None
-            and asset not in occupied_assets
-            and len(occupied_assets) >= self.config.max_positions
-        ):
+        if self.config.max_positions is not None and count > self.config.max_positions:
             raise RiskLimitError(f"Max positions ({self.config.max_positions}) reached")
+
+    async def _preflight_targets(
+        self,
+        orders: dict[str, float],
+        prices: dict[str, float],
+        positions: Mapping[str, Position],
+        equity: float,
+        cash: float,
+        fee_bps: float,
+        cutoff: datetime,
+    ) -> None:
+        """Reserve gross and available funds without assuming proceeds from another child."""
+        self._require_confirmed_submission()
+        self._require_external_execution_identity()
+        self._assert_persistence_ready()
+        if self.config.kill_switch_enabled or self._state.kill_switch_activated:
+            raise RiskLimitError("Kill switch active")
+        if self.pending_orders:
+            raise RiskLimitError("Reconcile pending orders before sizing an opening target")
+        if not math.isfinite(cash) or not math.isfinite(equity) or equity <= 0:
+            raise RiskLimitError("Invalid cash or account value")
+        self._check_rate_limit(len(orders))
+        catalog = self._target_catalog
+        for asset, pos in positions.items():
+            if pos.multiplier != 1 or getattr(pos, "variation_basis", None) is not None:
+                raise RiskLimitError("Unsupported non-stock inventory")
+            if catalog.entries is not None:
+                entry = catalog.stock(asset, cutoff)
+                if pos.quantity % entry.quantity_increment:
+                    raise RiskLimitError("Inventory violates quantity increment")
+        exposure = sum(abs(pos.quantity) * prices[a] for a, pos in positions.items())
+        count = len(positions)
+        fees = 0.0
+        for asset, delta in orders.items():
+            price = prices[asset]
+            value = abs(delta) * price
+            self._check_asset(asset)
+            self._check_duplicate(asset, abs(delta))
+            self._check_order_limits(abs(delta), value)
+            held = positions[asset].quantity if asset in positions else 0.0
+            projected = abs(held + delta)
+            # An earlier sale may still be working when the next order arrives.
+            increase = max(0.0, projected - abs(held)) * price
+            exposure += increase
+            count += int(asset not in positions)
+            self._check_projected_limits(projected * price, projected, exposure, count)
+            fees += value * fee_bps / 10_000
+            cash -= max(delta * price, increase)
+        if cash < fees or exposure + fees > equity:
+            raise RiskLimitError("Insufficient available funds or gross collateral")
+        projected_equity = equity - fees
+        start = self._state.session_start_equity or equity
+        peak = max(self._state.high_water_mark, equity)
+        if (
+            self.config.max_daily_loss is not None
+            and start - projected_equity > self.config.max_daily_loss
+        ):
+            raise RiskLimitError("Opening target would exceed daily loss limit")
+        if (
+            self.config.max_drawdown_pct is not None
+            and (peak - projected_equity) / peak > self.config.max_drawdown_pct
+        ):
+            raise RiskLimitError("Opening target would exceed drawdown limit")
+        if catalog.ib is not None:
+            if any(not qty.is_integer() for qty in orders.values()):
+                raise RiskLimitError("IB stock targets require whole shares")
+            await catalog.ib._preflight_stocks(list(prices))
+            if positions != self.positions or self.pending_orders:
+                raise RiskLimitError("Inventory changed during contract qualification")
 
     def _pending_risk_reservations(
         self,
@@ -2139,7 +2240,7 @@ class SafeBroker:
 
     # === State Persistence ===
 
-    def _load_state(self) -> RiskState:
+    def _load_state(self) -> "RiskState":
         """Load state from file or create new.
 
         Returns:

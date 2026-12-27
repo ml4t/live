@@ -72,6 +72,18 @@ jobs:
           uv run python scripts/qualification/run_stable_gate.py
           --group source --group deterministic --group stress --group performance
           --evidence-directory "${{ runner.temp }}/live-quality"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/specs
+          ref: 3b0db9d9e73232c23dddb0298c082e04764620e7
+          path: .specs
+          persist-credentials: false
+      - name: Exercise bound targets with the shared sizing contract
+        env:
+          PYTHONPATH: .specs/src
+        run: |
+          uv run --locked python -c 'from ml4t.specs import BoundTargetIntent, size_target_orders'
+          uv run --locked pytest -q tests/contracts/test_causal_strategy_parity.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:

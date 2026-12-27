@@ -1,9 +1,11 @@
 """Interactive Brokers execution for USD stocks using ib_async."""
 
 import asyncio
+import hashlib
 import logging
 import math
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -29,7 +31,7 @@ from ml4t.backtest.types import Order, OrderSide, OrderStatus, OrderType, Positi
 from ml4t.specs import ExecutionCapability
 
 from ml4t.live.orders import CanonicalOrderRequest
-from ml4t.live.persistence import redact_sensitive
+from ml4t.live.persistence import _canonical_json, redact_sensitive
 
 logger = logging.getLogger(__name__)
 
@@ -101,10 +103,13 @@ class IBBroker:
         client_id: int = 1,
         account: str | None = None,
         market_data_type: int | None = None,
+        *,
+        stock_contract_ids: Mapping[str, int] | None = None,
     ) -> None:
         """Initialize IBBroker.
 
         Args:
+            stock_contract_ids: Expected IB contract IDs by symbol for bound stock targets.
             host: IB Gateway/TWS host (default: '127.0.0.1')
             port: IB Gateway/TWS port (default: 7497 for paper)
             client_id: Unique client ID (default: 1)
@@ -121,6 +126,10 @@ class IBBroker:
         self._client_id = client_id
         self._account = account
         self._configured_account = account
+        self._stock_contract_ids = dict(stock_contract_ids or {})
+        ids = self._stock_contract_ids.values()
+        if any(type(i) is not int or i <= 0 for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError("Expected distinct positive IB stock contract IDs")
         self._market_data_type = market_data_type
 
         self.ib = IB()
@@ -679,38 +688,62 @@ class IBBroker:
             return False
         return True
 
-    def _stock_symbol(self, contract: Contract) -> str:
+    def _stock_route(self, assets: list[str]) -> str:
+        if not self._configured_account or self._account != self._configured_account:
+            raise ValueError("Bound stock targets require an explicit matching IB account")
+        if not self._stock_contract_ids.keys() >= set(assets):
+            raise ValueError("Missing IB stock contract ID")
+        ids = {asset: self._stock_contract_ids[asset] for asset in assets}
+        return hashlib.sha256(_canonical_json([self._account, self._client_id, ids])).hexdigest()
+
+    async def _preflight_stocks(self, assets: list[str]) -> None:
+        if self._stock_contract_ids:
+            self._stock_route(assets)
+        contracts = [await self._resolve_stock(asset) for asset in assets]
+        # No cache writes until every symbol has a unique match. Check again
+        # after awaits because callbacks can introduce conflicting identities.
+        self._raise_snapshot_error()
+        for contract in contracts:
+            self._stock_symbol(contract, remember=False)
+        for contract in contracts:
+            self._stock_symbol(contract)
+
+    def _stock_symbol(self, contract: Contract, *, remember: bool = True) -> str:
         symbol = contract.symbol.strip().upper()
         if (
             not symbol
             or contract.secType != "STK"
             or contract.currency != "USD"
+            or getattr(contract, "multiplier", "") not in {"", "1"}
             or type(contract.conId) is not int
             or contract.conId <= 0
         ):
             raise ValueError("Expected a qualified USD stock contract")
+        expected = self._stock_contract_ids.get(symbol)
+        if expected is not None and expected != contract.conId:
+            raise ValueError("Configured IB stock contract ID differs from qualified contract")
         known = self._contracts.get(symbol)
         if known is not None and known.conId != contract.conId:
             raise ValueError("Conflicting IB contract IDs for one symbol")
-        if known is None:
+        if known is None and remember:
             self._contracts[symbol] = Stock(symbol, "SMART", "USD", conId=contract.conId)
         return symbol
+
+    async def _resolve_stock(self, symbol: str) -> Contract:
+        if symbol in self._contracts:
+            return self._contracts[symbol]
+        matches = await asyncio.wait_for(
+            self.ib.qualifyContractsAsync(Stock(symbol, "SMART", "USD")),
+            timeout=IB_CONTRACT_TIMEOUT,
+        )
+        if len(matches) != 1 or not isinstance(matches[0], Contract) or matches[0].symbol != symbol:
+            raise ValueError(f"Could not resolve a unique USD stock contract for {symbol}")
+        return matches[0]
 
     async def _get_contract(self, asset: str) -> Contract:
         """Resolve each USD stock to one IB contract before sending an order."""
         symbol = asset.strip().upper()
-        if symbol not in self._contracts:
-            matches = await asyncio.wait_for(
-                self.ib.qualifyContractsAsync(Stock(symbol, "SMART", "USD")),
-                timeout=IB_CONTRACT_TIMEOUT,
-            )
-            if (
-                len(matches) != 1
-                or not isinstance(matches[0], Contract)
-                or matches[0].symbol != symbol
-            ):
-                raise ValueError(f"Could not resolve a unique USD stock contract for {symbol}")
-            self._stock_symbol(matches[0])
+        self._stock_symbol(await self._resolve_stock(symbol))
         return self._contracts[symbol]
 
     def _create_ib_order(

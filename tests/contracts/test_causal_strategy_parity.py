@@ -1185,3 +1185,587 @@ async def test_aggregation_preserves_declared_timezone_for_calendar_free_session
         await engine.connect()
         await engine.run()
         assert strategy.accepted == historical.accepted
+
+
+@pytest.mark.parametrize("asset", ["MESZ26", "MES.c.0", "ES1!"])
+async def test_untyped_contract_or_series_never_fills_as_stock(tmp_path, asset):
+    intent = replace(
+        target_intent(position_rule_policy_id=None),
+        targets=(AssetTarget(asset, TargetMeasure.WEIGHT, 0.5),),
+    )
+    timestamp = market_events()[0][0]
+    events = [(timestamp, {asset: {"open": 5000.0, "close": 5000.0}}, {})]
+
+    class Prepare(ContractStrategy):
+        def on_data(self, timestamp, data, context, broker):
+            pass
+
+    with pytest.raises(UnsupportedLiveCapabilityError, match="stock"):
+        await run_live(Prepare(StrategyTrace(), intent), events, policy(), tmp_path)
+
+
+async def test_oversized_second_child_leaves_no_first_fill_or_interrupted_batch(tmp_path):
+    from ml4t.live import LiveStrategyRuntime, RiskLimitError
+
+    safe = SafeBroker(
+        DeterministicLiveBroker(),
+        LiveRiskConfig(
+            execution_mode="shadow", max_order_shares=10, state_file=str(tmp_path / "s")
+        ),
+    )
+    intent = replace(
+        target_intent(position_rule_policy_id=None),
+        targets=(
+            AssetTarget("A", TargetMeasure.WEIGHT, 0.005),
+            AssetTarget("B", TargetMeasure.WEIGHT, 0.02),
+        ),
+    )
+    runtime = LiveStrategyRuntime(safe, policy(), intent.lifecycle_version)
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    runtime.register_target_intent(intent)
+    before = safe.load_portable_strategy_state()
+    timestamp, data, context = market_events()[0]
+    with pytest.raises(RiskLimitError, match="exceeds max 10"):
+        await runtime.process_market_event(
+            timestamp, dict.fromkeys(("A", "B"), data["SPY"]), context
+        )
+    assert not safe.positions and await safe.get_cash_async() == 100000
+    assert not runtime.children and safe.load_portable_strategy_state() == before
+    safe.close_persistence()
+
+
+def test_catalog_explicitly_requires_shared_sizing(tmp_path, monkeypatch):
+    import ml4t.specs as specs
+
+    monkeypatch.delattr(specs, "size_target_orders", raising=False)
+    with pytest.raises(ValueError, match="ml4t-specs"):
+        SafeBroker(
+            DeterministicLiveBroker(),
+            LiveRiskConfig(execution_mode="shadow", state_file=str(tmp_path / "s")),
+            instrument_catalog={},
+        )
+
+
+@pytest.fixture
+def terms():
+    import ml4t.specs as specs
+
+    if not hasattr(specs, "BoundTargetIntent"):
+        pytest.skip("The locked Specs distribution predates bound targets")
+    return specs.InstrumentBinding(
+        asset="SPY",
+        instrument_id="us-spy",
+        instrument_type="equity",
+        exchange="ARCX",
+        currency="USD",
+        multiplier=1,
+        tick_size=0.01,
+        quantity_increment=1,
+        available_at=datetime(2026, 8, 8, tzinfo=UTC),
+    )
+
+
+def _bound_portfolio(*legs, **changes):
+    from ml4t.specs import BoundTargetIntent
+
+    intent = replace(
+        target_intent(position_rule_policy_id=None),
+        targets=tuple(AssetTarget(b.asset, TargetMeasure.WEIGHT, w) for b, w in legs),
+        **changes,
+    )
+    return BoundTargetIntent(intent, tuple(b for b, _ in legs))
+
+
+def _target_broker(tmp_path, *entries, ib=None, **limits):
+    return SafeBroker(
+        ib or DeterministicLiveBroker(),
+        LiveRiskConfig(
+            execution_mode="paper" if ib else "shadow",
+            state_file=str(tmp_path / "bound.json"),
+            **({"max_order_value": 100000, "max_position_value": 100000} | limits),
+        ),
+        instrument_catalog={b.asset: b for b in entries},
+    )
+
+
+def _target_runtime(safe, fee_bps=0):
+    from ml4t.live import LiveStrategyRuntime
+
+    runtime = LiveStrategyRuntime(
+        safe,
+        replace(policy(), fee_bps=fee_bps),
+        policy().lifecycle_version,
+        feed_spec=FeedSpec(
+            time_contract_version=2,
+            calendar="NYSE",
+            timestamp_semantics=TimestampSemantics.EVENT_TIME,
+        ),
+    )
+    runtime.active_phase = LifecyclePhase.CAUSAL_INITIALIZATION
+    return runtime
+
+
+@pytest.mark.parametrize("weight,shares,cash", [(0.5, 10, 50000), (-0.5, -10, 150000)])
+async def test_signed_bound_stock_is_held_once_across_gap_and_restart(
+    tmp_path, terms, weight, shares, cash
+):
+    bound = _bound_portfolio((terms, weight))
+
+    class Prepare(Strategy):
+        def on_prepare(self, broker, config=None):
+            assert broker.register_target_intent(bound) == bound.intent
+
+        def on_data(self, timestamp, data, context, broker):
+            pass
+
+    timestamp = market_events()[0][0]
+    events = [(timestamp, {"SPY": {"open": 5000.0, "close": 5000.0}}, {})]
+    safe = _target_broker(tmp_path, terms)
+    engine = LiveEngine(Prepare(), safe, DeterministicLiveFeed(events), execution_policy=policy())
+    await engine.connect()
+    await engine.run()
+    (child,) = engine.strategy_runtime.children
+    assert (child.side.value, child.quantity) == ("buy" if shares > 0 else "sell", 10)
+    assert safe.positions["SPY"].quantity == shares
+    assert await safe.get_cash_async() == cash
+    assert await safe.get_account_value_async() == 100000
+    safe.close_persistence()
+
+    safe = _target_broker(tmp_path, terms)
+    runtime = _target_runtime(safe)
+    runtime.register_target_intent(bound)
+    next_target = replace(
+        bound,
+        intent=replace(
+            bound.intent,
+            intent_id="repeat",
+            idempotency_key="second",
+            effective_session=date(2026, 8, 13),
+        ),
+    )
+    runtime.register_target_intent(next_target)
+    await runtime.process_market_event(
+        timestamp.replace(day=13), {"SPY": {"open": 5000.0, "close": 6000.0}}, {}
+    )
+    assert runtime.children == (child,)
+    assert await safe.get_cash_async() == cash
+    assert await safe.get_account_value_async() == 100000 + shares * 1000
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize(
+    "residual,expected", [(ResidualPolicy.LARGEST_REMAINDER, 101), (ResidualPolicy.KEEP_CASH, 100)]
+)
+async def test_bound_residual_policy_changes_actual_shadow_fill(
+    tmp_path, terms, residual, expected
+):
+    second = replace(terms, asset="QQQ", instrument_id="us-qqq")
+    safe = _target_broker(tmp_path, terms, second)
+    runtime = _target_runtime(safe)
+    runtime.register_target_intent(
+        _bound_portfolio((terms, 0.1007), (second, 0.1005), residual=residual)
+    )
+    timestamp, data, ctx = market_events()[0]
+    await runtime.process_market_event(timestamp, data | {"QQQ": data["SPY"]}, ctx)
+    assert {a: p.quantity for a, p in safe.positions.items()} == {"SPY": expected, "QQQ": 100}
+    assert await safe.get_cash_async() == 90000 - 100 * expected
+    safe.close_persistence()
+
+
+async def test_bound_lot_and_fee_affect_both_quantity_and_cash(tmp_path, terms):
+    lot = replace(terms, quantity_increment=5)
+    safe = _target_broker(tmp_path, lot)
+    runtime = _target_runtime(safe, fee_bps=10)
+    runtime.register_target_intent(_bound_portfolio((lot, 0.5)))
+    await runtime.process_market_event(*market_events()[0])
+    assert safe.positions["SPY"].quantity == 495
+    assert await safe.get_cash_async() == pytest.approx(50450.5)
+    assert await safe.get_account_value_async() == pytest.approx(99950.5)
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize(
+    "error", ["future", "wrong_id", "currency", "fractional", "late", "missing"]
+)
+def test_ineligible_second_leg_never_registers_first(tmp_path, terms, error):
+    stock = replace(terms, asset="ZZZ", instrument_id="other")
+    leg = {
+        "future": replace(
+            stock, instrument_type="future", multiplier=5, root="Z", expiry=date(2026, 12, 18)
+        ),
+        "currency": replace(stock, currency="EUR"),
+        "fractional": replace(stock, quantity_increment=0.5),
+    }.get(error, stock)
+    catalog_entry = {
+        "wrong_id": replace(stock, instrument_id="different"),
+        "late": replace(stock, available_at=market_events()[0][0]),
+        "missing": replace(stock, asset="XYZ"),
+    }.get(error, leg)
+    safe = _target_broker(tmp_path, terms, catalog_entry)
+    runtime = _target_runtime(safe)
+    with pytest.raises(
+        (ValueError, UnsupportedLiveCapabilityError), match="stock|conflicting|unavailable"
+    ):
+        runtime.register_target_intent(_bound_portfolio((terms, 0.2), (leg, 0.5)))
+    assert not runtime.targets and not safe.load_portable_strategy_state()
+    assert not safe.positions and not (tmp_path / "bound.json").exists()
+    safe.close_persistence()
+
+
+def test_two_contracts_cannot_be_dispatched_as_shadow_shares(tmp_path, terms):
+    from ml4t.specs import size_target_orders
+
+    future = replace(
+        terms,
+        asset="MESZ26",
+        instrument_id="CME-MES-202612",
+        instrument_type="future",
+        exchange="CME",
+        root="MES",
+        expiry=date(2026, 12, 18),
+        multiplier=5,
+        tick_size=0.25,
+    )
+    bound = _bound_portfolio((future, 0.5))
+    opening = market_events()[0][0]
+    assert size_target_orders(
+        bound,
+        equity=100000,
+        cash=100000,
+        holdings={"MESZ26": 0},
+        prices={"MESZ26": (5000, opening)},
+        as_of=opening,
+        policy=policy(),
+        opening_session=opening.date(),
+    ) == {"MESZ26": 2}
+    safe = _target_broker(tmp_path, future)
+    with pytest.raises(ValueError, match="stock"):
+        _target_runtime(safe).register_target_intent(bound)
+    assert not safe.positions and not safe.load_portable_strategy_state()
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize(
+    "limits,weight,reason",
+    [
+        ({"max_total_exposure": 15000}, -0.1, "Total exposure"),
+        ({"max_order_shares": 1000}, -0.6, "collateral"),
+        ({"max_orders_per_minute": 1}, 0.1, "Rate limit"),
+        ({"blocked_assets": {"SPY"}}, 0.1, "blocked"),
+        ({"max_positions": 1}, 0.1, "Max positions"),
+    ],
+)
+async def test_second_stock_cannot_bypass_portfolio_limits(tmp_path, terms, limits, weight, reason):
+    second = replace(terms, asset="QQQ", instrument_id="us-qqq")
+    safe = _target_broker(tmp_path, terms, second, **limits)
+    runtime = _target_runtime(safe)
+    runtime.register_target_intent(_bound_portfolio((terms, weight), (second, abs(weight))))
+    before = (tmp_path / "bound.json").read_bytes()
+    timestamp, data, ctx = market_events()[0]
+    from ml4t.live import RiskLimitError
+
+    with pytest.raises(RiskLimitError, match=reason):
+        await runtime.process_market_event(timestamp, data | {"QQQ": data["SPY"]}, ctx)
+    assert not safe.positions and not runtime.children
+    assert await safe.get_cash_async() == 100000
+    assert (tmp_path / "bound.json").read_bytes() == before
+    safe.close_persistence()
+
+
+@pytest.fixture
+def offline_ib(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from ib_async import AccountValue, Stock
+
+    import ml4t.live.runtime as runtime_module
+    from ml4t.live import IBBroker
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return market_events()[0][0].astimezone(tz)
+
+    monkeypatch.setattr(runtime_module, "datetime", Clock)
+
+    def create(account="DU1", ids=None, cash=100000):
+        broker = IBBroker(account=account, stock_contract_ids={"SPY": 123} if ids is None else ids)
+        broker._connected = True
+        broker.ib.client._apiReady = True
+        broker.ib.wrapper.clientId = 1
+        broker.ib.client._reqIdSeq = 1
+        broker.ib.positionEvent += broker._on_position
+        place = MagicMock()
+        monkeypatch.setattr(broker.ib.client, "placeOrder", place)
+        monkeypatch.setattr(
+            broker.ib,
+            "accountValues",
+            lambda: [
+                AccountValue("DU2", "AvailableFunds", "500000", "USD", ""),
+                AccountValue("DU1", "AvailableFunds", str(cash), "USD", ""),
+                AccountValue("DU1", "NetLiquidation", "100000", "USD", ""),
+            ],
+        )
+
+        def qualify(stock):
+            return [
+                Stock(stock.symbol, "SMART", "USD", conId={"SPY": 123, "QQQ": 456}[stock.symbol])
+            ]
+
+        monkeypatch.setattr(broker.ib, "qualifyContractsAsync", AsyncMock(side_effect=qualify))
+        return broker, place
+
+    return create
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "missing",
+        "empty",
+        "unknown_account",
+        "stale",
+        "short_cash",
+        "inventory",
+        "foreign_id",
+        "duplicate",
+    ],
+)
+async def test_ib_rejects_entire_target_before_first_order(tmp_path, terms, offline_ib, error):
+    from ib_async import Future
+
+    from ml4t.live import RiskLimitError
+
+    second = replace(terms, asset="QQQ", instrument_id="us-qqq")
+    ids = {"SPY": 123, "QQQ": 456}
+    if error == "duplicate":
+        with pytest.raises(ValueError, match="distinct"):
+            offline_ib(ids={"SPY": 123, "QQQ": 123})
+        return
+    ib, place = offline_ib(
+        account=None if error == "unknown_account" else "DU1",
+        ids={"empty": {}, "missing": {"QQQ": 456}, "foreign_id": ids | {"SPY": 321}}.get(
+            error, ids
+        ),
+        cash=15000 if error == "short_cash" else 100000,
+    )
+    safe = _target_broker(tmp_path, terms, second, ib=ib)
+    runtime = _target_runtime(safe)
+    bound = _bound_portfolio((terms, 0.1), (second, 0.1))
+    if error in {"empty", "missing", "unknown_account"}:
+        with pytest.raises(ValueError, match="contract ID|explicit"):
+            runtime.register_target_intent(bound)
+        assert not safe.load_portable_strategy_state()
+    else:
+        runtime.register_target_intent(bound)
+        before = (tmp_path / "bound.json").read_bytes()
+        if error == "stale":
+            ib._account = "DU2"
+        if error == "inventory":
+            ib.ib.wrapper.position(
+                "DU1", Future("ES", "202612", "CME", currency="USD", conId=80), 1, 4000
+            )
+        timestamp, data, ctx = market_events()[0]
+        with pytest.raises(
+            (ValueError, RuntimeError, RiskLimitError), match="contract|account|funds"
+        ):
+            await runtime.process_market_event(timestamp, data | {"QQQ": data["SPY"]}, ctx)
+        assert (tmp_path / "bound.json").read_bytes() == before
+    assert not runtime.children
+    place.assert_not_called()
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+async def test_ib_bound_sale_recovers_identity_without_replay(
+    tmp_path, terms, offline_ib, monkeypatch, lost_reply
+):
+    from ml4t.live import CorruptStateError, LiveIntentError
+
+    ib, place = offline_ib()
+    safe = _target_broker(tmp_path, terms, ib=ib)
+    runtime = _target_runtime(safe)
+    bound = _bound_portfolio((terms, -0.1))
+    runtime.register_target_intent(bound)
+    if lost_reply:
+        original = ib.ib.placeOrder
+
+        def lose_reply(*args):
+            original(*args)
+            raise TimeoutError("reply lost")
+
+        monkeypatch.setattr(ib.ib, "placeOrder", lose_reply)
+        with pytest.raises(RuntimeError, match="reply lost"):
+            await runtime.process_market_event(*market_events()[0])
+    else:
+        await runtime.process_market_event(*market_events()[0])
+    _, contract, order = place.call_args.args
+    assert (contract.conId, order.action, order.totalQuantity, order.account) == (
+        123,
+        "SELL",
+        100,
+        "DU1",
+    )
+    assert len(ib.ib.openTrades()) == 1
+    safe.close_persistence()
+    before = (tmp_path / "bound.json").read_bytes()
+    for adapter, entry in [
+        (offline_ib(account="DU2")[0], terms),
+        (offline_ib(ids={"SPY": 999})[0], terms),
+        (ib, replace(terms, instrument_id="new-id")),
+    ]:
+        with pytest.raises(CorruptStateError, match="binding or route"):
+            _target_broker(tmp_path, entry, ib=adapter)
+        assert (tmp_path / "bound.json").read_bytes() == before
+    safe = _target_broker(tmp_path, terms, ib=ib)
+    if lost_reply:
+        with pytest.raises(LiveIntentError, match="Interrupted"):
+            _target_runtime(safe)
+        report = await safe.preview_reconciliation_async()
+        assert report["unconfirmed_submission"]["child_intent_id"] == "initial-portfolio:SPY"
+    else:
+        runtime = _target_runtime(safe)
+        runtime.register_target_intent(bound)
+        await runtime.process_market_event(*market_events()[0])
+    assert place.call_count == 1 and len(ib.ib.openTrades()) == 1
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize(
+    "case", ["conflict", "cash", "rate", "pending", "fractional", "inventory_change", "success"]
+)
+async def test_legacy_ib_orders_need_whole_batch_admission(tmp_path, offline_ib, case):
+    from ib_async import Stock
+
+    from ml4t.live import RiskLimitError
+
+    ib, place = offline_ib(
+        ids={"QQQ": 456, "SPY": 321 if case == "conflict" else 123},
+        cash=5000 if case == "cash" else 100000,
+    )
+    safe = SafeBroker(
+        ib,
+        LiveRiskConfig(
+            execution_mode="paper",
+            state_file=str(tmp_path / "s"),
+            max_orders_per_minute=1 if case == "rate" else 10,
+        ),
+    )
+    runtime = _target_runtime(safe)
+    intent = replace(
+        target_intent(position_rule_policy_id=None),
+        targets=(
+            AssetTarget("QQQ", TargetMeasure.WEIGHT, 0.05),
+            AssetTarget("SPY", TargetMeasure.WEIGHT, 0.0505),
+        ),
+        rounding=RoundingPolicy.NONE if case == "fractional" else RoundingPolicy.TOWARD_ZERO,
+    )
+    runtime.register_target_intent(intent)
+    timestamp, data, context = market_events()[0]
+    quotes = data | {"QQQ": data["SPY"]}
+    if case == "pending":
+        await ib.submit_order_async("QQQ", 1)
+        place.reset_mock()
+    if case == "inventory_change":
+        qualify = ib.ib.qualifyContractsAsync.side_effect
+
+        def update(stock):
+            ib.ib.wrapper.position("DU1", Stock("QQQ", "SMART", "USD", conId=456), 5, 100)
+            return qualify(stock)
+
+        ib.ib.qualifyContractsAsync.side_effect = update
+    if case == "success":
+        await runtime.process_market_event(timestamp, quotes, context)
+        assert [(c.args[1].conId, c.args[2].totalQuantity) for c in place.call_args_list] == [
+            (456, 50),
+            (123, 50),
+        ]
+    else:
+        with pytest.raises(
+            (ValueError, RiskLimitError), match="contract ID|funds|Rate|pending|whole|changed"
+        ):
+            await runtime.process_market_event(timestamp, quotes, context)
+        place.assert_not_called()
+        assert not runtime.children
+    safe.close_persistence()
+
+
+def test_stock_terms_observed_after_cutoff_are_not_retroactive(tmp_path, terms):
+    bound = _bound_portfolio((terms, 0.1), information_cutoff=terms.available_at)
+    observed = replace(terms, available_at=bound.intent.decision_time)
+    safe = _target_broker(tmp_path, observed)
+    runtime = _target_runtime(safe)
+    with pytest.raises(ValueError, match="known"):
+        runtime.register_target_intent(bound)
+    assert not runtime.targets and not safe.load_portable_strategy_state()
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize(
+    "limit,reason",
+    [({"max_daily_loss": 2000}, "daily loss"), ({"max_drawdown_pct": 0.01}, "drawdown")],
+)
+async def test_opening_gap_blocks_the_batch_before_staging(tmp_path, limit, reason):
+    from ml4t.live import RiskLimitError
+
+    safe = SafeBroker(
+        DeterministicLiveBroker(),
+        LiveRiskConfig(execution_mode="shadow", state_file=str(tmp_path / "s"), **limit),
+    )
+    safe.record_market_snapshot("SPY", 100)
+    await safe.submit_order_async("SPY", 100)
+    runtime = _target_runtime(safe)
+    runtime.register_target_intent(target_intent(weight=0.1, position_rule_policy_id=None))
+    before = (tmp_path / "s").read_bytes()
+    timestamp, data, context = market_events()[0]
+    data["SPY"]["open"] = 70
+    with pytest.raises(RiskLimitError, match=reason):
+        await runtime.process_market_event(timestamp, data, context)
+    assert (tmp_path / "s").read_bytes() == before and not runtime.children
+    assert safe.positions["SPY"].current_price == 100
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize("override", [-10, float("nan"), float("inf")])
+async def test_direct_order_cannot_override_shadow_fees(tmp_path, override):
+    safe = SafeBroker(
+        DeterministicLiveBroker(),
+        LiveRiskConfig(execution_mode="shadow", state_file=str(tmp_path / "s")),
+    )
+    safe.record_market_snapshot("SPY", 100)
+    with pytest.raises(ValueError, match="fee"):
+        await safe.submit_order_async("SPY", 10, _target_fee_bps=override)
+    assert not safe.positions and await safe.get_cash_async() == 100000
+    safe.close_persistence()
+
+
+@pytest.mark.parametrize("fault", ["unknown", "late", "price", "exposure"])
+async def test_outside_holding_is_checked_before_opening_effects(tmp_path, terms, fault):
+    from ml4t.live import LiveIntentError, RiskLimitError
+
+    other = replace(terms, asset="QQQ", instrument_id="us-qqq")
+    if fault == "late":
+        other = replace(other, available_at=market_events()[0][0])
+    catalog = [terms] if fault == "unknown" else [terms, other]
+    safe = _target_broker(tmp_path, *catalog, max_total_exposure=15000)
+    safe.record_market_snapshot("QQQ", 100)
+    await safe.submit_order_async("QQQ", -100)
+    runtime = _target_runtime(safe)
+    runtime.register_target_intent(_bound_portfolio((terms, 0.1)))
+    before = (tmp_path / "bound.json").read_bytes()
+    timestamp, data, ctx = market_events()[0]
+    if fault != "price":
+        data["QQQ"] = {"open": 110.0, "close": 1.0}
+    with pytest.raises(
+        (ValueError, RiskLimitError, LiveIntentError),
+        match={
+            "unknown": "known",
+            "late": "known",
+            "price": "no data",
+            "exposure": "Total exposure",
+        }[fault],
+    ):
+        await runtime.process_market_event(timestamp, data, ctx)
+    assert (tmp_path / "bound.json").read_bytes() == before
+    assert safe.positions["QQQ"].current_price == 100 and not runtime.children
+    safe.close_persistence()
