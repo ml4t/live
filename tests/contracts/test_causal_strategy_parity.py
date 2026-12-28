@@ -1576,6 +1576,43 @@ async def test_ib_rejects_entire_target_before_first_order(tmp_path, terms, offl
     safe.close_persistence()
 
 
+@pytest.mark.parametrize(
+    ("entry_price", "exposure_limit", "rejected_exposure"),
+    [(100, 17_000, "20,000"), (160, 20_000, "23,000"), (160, 23_000, None)],
+)
+async def test_ib_target_reserves_working_sale_before_submitting_any_order(
+    tmp_path, terms, offline_ib, entry_price, exposure_limit, rejected_exposure
+):
+    from ib_async import Stock
+
+    from ml4t.live import RiskLimitError
+
+    ib, place = offline_ib(ids={"SPY": 123, "QQQ": 456})
+    ib.ib.wrapper.position("DU1", Stock("QQQ", "SMART", "USD", conId=456), 100, entry_price)
+    qqq = replace(terms, asset="QQQ", instrument_id="us-qqq")
+    safe = _target_broker(tmp_path, qqq, terms, ib=ib, max_total_exposure=exposure_limit)
+    try:
+        runtime = _target_runtime(safe)
+        runtime.register_target_intent(_bound_portfolio((qqq, 0.05), (terms, 0.05)))
+        before = (tmp_path / "bound.json").read_bytes()
+        timestamp, data, ctx = market_events()[0]
+        quotes = data | {"QQQ": data["SPY"]}
+        if rejected_exposure is None:
+            await runtime.process_market_event(timestamp, quotes, ctx)
+            assert [
+                (call.args[1].conId, call.args[2].action, call.args[2].totalQuantity)
+                for call in place.call_args_list
+            ] == [(456, "SELL", 50), (123, "BUY", 50)]
+        else:
+            with pytest.raises(RiskLimitError, match=rf"Total exposure \${rejected_exposure}"):
+                await runtime.process_market_event(timestamp, quotes, ctx)
+            place.assert_not_called()
+            assert not runtime.children
+            assert (tmp_path / "bound.json").read_bytes() == before
+    finally:
+        safe.close_persistence()
+
+
 @pytest.mark.parametrize("lost_reply", [False, True])
 async def test_ib_bound_sale_recovers_identity_without_replay(
     tmp_path, terms, offline_ib, monkeypatch, lost_reply

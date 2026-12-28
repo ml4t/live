@@ -147,9 +147,10 @@ venue controls how much fills.
 
 Live requires opening prices for the whole portfolio and no outstanding orders
 before it sends a child. It checks risk limits, gross stock exposure against
-equity and available funds for new exposure and fees. Expected proceeds from
-another child cannot fund a purchase. Reduce first and reconcile those fills
-before reusing the capital.
+equity and available funds for new exposure and fees. In paper and live modes,
+the gross risk limit also reserves each earlier child as a working order.
+Expected proceeds from another child cannot fund a purchase. Reduce first and
+reconcile those fills before reusing the capital.
 
 Live saves the planned children before submitting an opening batch. If the
 process stops before it saves completion, a restart raises `LiveIntentError`.

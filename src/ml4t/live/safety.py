@@ -2037,7 +2037,9 @@ class SafeBroker:
                 entry = catalog.stock(asset, cutoff)
                 if pos.quantity % entry.quantity_increment:
                     raise RiskLimitError("Inventory violates quantity increment")
-        exposure = sum(abs(pos.quantity) * prices[a] for a, pos in positions.items())
+        opening_exposure = sum(abs(pos.quantity) * prices[a] for a, pos in positions.items())
+        collateral_exposure = opening_exposure
+        working_reservations = 0.0
         count = len(positions)
         fees = 0.0
         for asset, delta in orders.items():
@@ -2046,16 +2048,25 @@ class SafeBroker:
             self._check_asset(asset)
             self._check_duplicate(asset, abs(delta))
             self._check_order_limits(abs(delta), value)
-            held = positions[asset].quantity if asset in positions else 0.0
+            position = positions.get(asset)
+            held = position.quantity if position is not None else 0.0
             projected = abs(held + delta)
-            # An earlier sale may still be working when the next order arrives.
-            increase = max(0.0, projected - abs(held)) * price
-            exposure += increase
+            exposure_change = (projected - abs(held)) * price
+            increase = max(0.0, exposure_change)
+            collateral_exposure += increase
+            exposure = collateral_exposure
+            if not self.config.shadow_mode:
+                # Dispatch reserves each prior working order in addition to current holdings.
+                exposure = max(exposure, opening_exposure + working_reservations + exposure_change)
+                reservation_price = (
+                    max(price, position.entry_price) if position is not None else price
+                )
+                working_reservations += abs(delta) * reservation_price
             count += int(asset not in positions)
             self._check_projected_limits(projected * price, projected, exposure, count)
             fees += value * fee_bps / 10_000
             cash -= max(delta * price, increase)
-        if cash < fees or exposure + fees > equity:
+        if cash < fees or collateral_exposure + fees > equity:
             raise RiskLimitError("Insufficient available funds or gross collateral")
         projected_equity = equity - fees
         start = self._state.session_start_equity or equity
