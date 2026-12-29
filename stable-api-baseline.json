@@ -133,7 +133,7 @@
   },
   "distribution": {
     "name": "ml4t-live",
-    "version": "0.2.1.dev10+g2cf76f1.d20261226"
+    "version": "0.2.1.dev8+gc8cd112.d20261226"
   },
   "entry_points": {
     "ml4t-live": "ml4t.live.cli.main:app"
@@ -849,7 +849,7 @@
         {
           "kind": "method",
           "name": "register_target_intent",
-          "signature": "(self, intent: 'CanonicalTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
+          "signature": "(self, intent: 'CanonicalTargetIntent | specs.BoundTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
         },
         {
           "kind": "method",
@@ -1332,7 +1332,7 @@
       ],
       "module": "ml4t.live",
       "name": "IBBroker",
-      "signature": "(host: str = '127.0.0.1', port: int = 7497, client_id: int = 1, account: str | None = None, market_data_type: int | None = None) -> None"
+      "signature": "(host: str = '127.0.0.1', port: int = 7497, client_id: int = 1, account: str | None = None, market_data_type: int | None = None, *, stock_contract_ids: collections.abc.Mapping[str, int] | None = None) -> None"
     },
     {
       "bases": [
@@ -1685,7 +1685,7 @@
         {
           "kind": "method",
           "name": "register_target_intent",
-          "signature": "(self, intent: 'CanonicalTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
+          "signature": "(self, intent: 'CanonicalTargetIntent | specs.BoundTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
         },
         {
           "kind": "method",
@@ -2305,7 +2305,7 @@
       ],
       "module": "ml4t.live",
       "name": "SafeBroker",
-      "signature": "(broker: ml4t.live.protocols.AsyncBrokerProtocol, config: ml4t.live.safety.LiveRiskConfig) -> None"
+      "signature": "(broker: ml4t.live.protocols.AsyncBrokerProtocol, config: ml4t.live.safety.LiveRiskConfig, *, instrument_catalog: 'Mapping[str, specs.InstrumentBinding] | None' = None) -> None"
     },
     {
       "bases": [
@@ -2410,7 +2410,7 @@
         {
           "kind": "method",
           "name": "register_target_intent",
-          "signature": "(self, intent: 'CanonicalTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
+          "signature": "(self, intent: 'CanonicalTargetIntent | specs.BoundTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
         },
         {
           "kind": "method",
@@ -2771,7 +2771,7 @@
       ],
       "module": "ml4t.live.brokers",
       "name": "IBBroker",
-      "signature": "(host: str = '127.0.0.1', port: int = 7497, client_id: int = 1, account: str | None = None, market_data_type: int | None = None) -> None"
+      "signature": "(host: str = '127.0.0.1', port: int = 7497, client_id: int = 1, account: str | None = None, market_data_type: int | None = None, *, stock_contract_ids: collections.abc.Mapping[str, int] | None = None) -> None"
     },
     {
       "bases": [
@@ -3004,7 +3004,7 @@
       ],
       "module": "ml4t.live.brokers.ib",
       "name": "IBBroker",
-      "signature": "(host: str = '127.0.0.1', port: int = 7497, client_id: int = 1, account: str | None = None, market_data_type: int | None = None) -> None"
+      "signature": "(host: str = '127.0.0.1', port: int = 7497, client_id: int = 1, account: str | None = None, market_data_type: int | None = None, *, stock_contract_ids: collections.abc.Mapping[str, int] | None = None) -> None"
     },
     {
       "classification": "internal",
@@ -5106,7 +5106,7 @@
         {
           "kind": "method",
           "name": "register_target_intent",
-          "signature": "(self, intent: 'CanonicalTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
+          "signature": "(self, intent: 'CanonicalTargetIntent | specs.BoundTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
         },
         {
           "kind": "method",
@@ -5214,7 +5214,7 @@
         {
           "kind": "method",
           "name": "register_target_intent",
-          "signature": "(self, intent: 'CanonicalTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
+          "signature": "(self, intent: 'CanonicalTargetIntent | specs.BoundTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
         },
         {
           "kind": "method",
@@ -5836,7 +5836,7 @@
       ],
       "module": "ml4t.live.safety",
       "name": "SafeBroker",
-      "signature": "(broker: ml4t.live.protocols.AsyncBrokerProtocol, config: ml4t.live.safety.LiveRiskConfig) -> None"
+      "signature": "(broker: ml4t.live.protocols.AsyncBrokerProtocol, config: ml4t.live.safety.LiveRiskConfig, *, instrument_catalog: 'Mapping[str, specs.InstrumentBinding] | None' = None) -> None"
     },
     {
       "bases": [
@@ -5923,6 +5923,11 @@
           "kind": "method",
           "name": "is_session",
           "signature": "(self, label: 'date') -> 'bool'"
+        },
+        {
+          "kind": "method",
+          "name": "session",
+          "signature": "(self, label: 'date') -> '_Session | None'"
         },
         {
           "kind": "method",
@@ -6043,7 +6048,7 @@
         {
           "kind": "method",
           "name": "register_target_intent",
-          "signature": "(self, intent: 'CanonicalTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
+          "signature": "(self, intent: 'CanonicalTargetIntent | specs.BoundTargetIntent', *, position_rules: 'PositionRule | None' = None) -> 'CanonicalTargetIntent'"
         },
         {
           "kind": "method",

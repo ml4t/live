@@ -561,7 +561,7 @@ class LiveEngine:
                         or typed_event.completion is EventCompletion.COMPLETE
                     )
                     record_market_data = getattr(self.broker, "_record_market_data", None)
-                    if callable(record_market_data) and complete_or_non_bar:
+                    if callable(record_market_data) and event_kind is not MarketEventKind.BAR:
                         record_market_data(timestamp, data, context)
 
                     try:

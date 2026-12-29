@@ -94,9 +94,63 @@ They will not run on restart. A later session needs its own target. Missing pric
 due target stop the batch before submission. If a batch was already staged when the window
 expired, reconcile it as an interrupted batch before restarting.
 
-Use `keep_cash` or `reject` for rounding residuals. Live rejects
-`largest_remainder` at registration. Backtest can allocate an extra share under
-that policy, so changing it requires checking the resulting quantities.
+### Stock targets and instrument terms
+
+Keep using `CanonicalTargetIntent` for existing stock portfolios with `keep_cash`
+or `reject`. This path assumes unit shares. Use uppercase stock symbols or share
+classes such as `BRK.B`. Live rejects dated futures codes and continuous series
+such as `MESZ26` and `MES.c.0`. A plain ticker can also refer to a different
+product, so use explicit terms whenever identity matters.
+
+For explicit terms, install a version of ML4T Specs that exports
+`InstrumentBinding`, `BoundTargetIntent` and `size_target_orders`. Specs 0.2.1
+supports the legacy path only. A configured catalog requires bound targets for
+the entire account. Supply independently verified terms keyed by symbol to
+`SafeBroker` and use a separate state file when changing modes.
+
+```python
+from ml4t.live import LiveRiskConfig, SafeBroker
+from ml4t.specs import BoundTargetIntent
+
+safe = SafeBroker(
+    adapter,
+    LiveRiskConfig(execution_mode="shadow", state_file="bound-stocks.json"),
+    instrument_catalog=verified_stocks,
+)
+
+# In the strategy's on_prepare callback
+broker.register_target_intent(BoundTargetIntent(intent, tuple(decision_terms)))
+```
+
+Both shadow and IB accept whole-share USD equities only. For IB, supply an
+explicit `account` and `stock_contract_ids` keyed by symbol to `IBBroker`.
+Live checks each qualified stock against its expected IB contract ID. A changed
+account, client, contract ID or economic binding blocks restart. Retain the
+original configuration and reconcile any open orders before changing these values.
+
+Bound targets use shared sizing for lot increments, current holdings and
+`largest_remainder` on eligible long-only weight targets. A positive `fee_bps`
+reserves costs and debits shadow cash on each opening fill. Other execution
+cost assumptions and latency must be zero. Restart with the same execution
+policy. IB fills and fees remain venue outcomes.
+
+For a bound shadow target, set `liquidity_fraction` below one to cap each
+opening fill at a fraction of the quoted size. This requires unit increments
+and an event-time quote at the exchange open. Supply the observed `ask_size`
+for purchases and `bid_size` for sales. A daily bar or total volume cannot
+establish opening liquidity. Missing or invalid sizes block the entire batch.
+Live rounds down to whole shares and cancels any remainder, including the
+whole order at zero size. Only filled shares incur commission. If
+`allow_partial_fills=False`, insufficient size blocks the entire batch.
+For IB use `liquidity_fraction=1` and `allow_partial_fills=True` because the
+venue controls how much fills.
+
+Live requires opening prices for the whole portfolio and no outstanding orders
+before it sends a child. It checks risk limits, gross stock exposure against
+equity and available funds for new exposure and fees. In paper and live modes,
+the gross risk limit also reserves each earlier child as a working order.
+Expected proceeds from another child cannot fund a purchase. Reduce first and
+reconcile those fills before reusing the capital.
 
 Live saves the planned children before submitting an opening batch. If the
 process stops before it saves completion, a restart raises `LiveIntentError`.

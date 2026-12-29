@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
+import ml4t.specs as specs
 from ml4t.backtest import IntentOutcome, IntentReconciliation
 from ml4t.backtest.risk.types import ActionType, PositionState
 from ml4t.backtest.types import Order, OrderSide, OrderStatus, OrderType
@@ -42,7 +44,7 @@ from ml4t.specs import OrderSide as SpecOrderSide
 from ml4t.specs import OrderType as SpecOrderType
 
 from .persistence import redact_sensitive
-from .safety import RiskLimitError
+from .safety import RiskLimitError, SafeBroker
 from .state_migration import (
     PORTABLE_STRATEGY_STATE_SCHEMA_VERSION,
     migrate_portable_strategy_state,
@@ -63,6 +65,11 @@ class LiveStrategyRuntimeError(RuntimeError):
 
 class UnsupportedLiveCapabilityError(LiveStrategyRuntimeError):
     """Raised before connection or submission for an unsupported declared capability."""
+
+
+def _require_stock_symbol(asset: str) -> None:
+    if not re.fullmatch(r"[A-Z]+(?:[.-][A-Z]|-[0-9]+)?", asset):
+        raise UnsupportedLiveCapabilityError(f"Opening targets require a USD stock symbol: {asset}")
 
 
 class LiveIntentError(LiveStrategyRuntimeError):
@@ -127,6 +134,10 @@ class LiveStrategyRuntime:
         self.active_phase: LifecyclePhase | None = None
         self.current_event_time: datetime | None = None
         self._targets: dict[str, CanonicalTargetIntent] = {}
+        self._bound: dict[str, specs.BoundTargetIntent] = {}
+        self._routes: dict[str, str] = {}
+        self._opening_fills: dict[str, dict[str, float]] = {}
+        self._rejected_children: dict[str, CanonicalChildOrderIntent] = {}
         self._idempotency: dict[str, str] = {}
         self._children: dict[str, CanonicalChildOrderIntent] = {}
         self._orders: dict[str, Order] = {}
@@ -164,6 +175,22 @@ class LiveStrategyRuntime:
     def position_rule_states(self) -> tuple[PositionRuleState, ...]:
         return tuple(self._rule_states.values())
 
+    def _validate_participation(self, bound: bool) -> None:
+        if self.policy.liquidity_fraction == 1:
+            return
+        if not bound:
+            raise UnsupportedLiveCapabilityError(
+                "Participation limits require a bound shadow target"
+            )
+        if (
+            self.calendar is None
+            or self.feed_spec.timestamp_semantics is not TimestampSemantics.EVENT_TIME
+            or self.feed_spec.bar_label is BarLabel.RIGHT
+        ):
+            raise UnsupportedLiveCapabilityError(
+                "Opening participation requires exchange event time"
+            )
+
     @staticmethod
     def _validate_residual_policy(intent: CanonicalTargetIntent) -> None:
         if intent.residual is ResidualPolicy.LARGEST_REMAINDER:
@@ -173,7 +200,7 @@ class LiveStrategyRuntime:
 
     def register_target_intent(
         self,
-        intent: CanonicalTargetIntent,
+        intent: CanonicalTargetIntent | specs.BoundTargetIntent,
         *,
         position_rules: PositionRule | None = None,
     ) -> CanonicalTargetIntent:
@@ -182,9 +209,27 @@ class LiveStrategyRuntime:
             raise UnsupportedLiveCapabilityError(
                 "live target intents require SafeBroker persistent strategy state"
             )
+        bound = None
+        if isinstance(intent, CanonicalTargetIntent):
+            if (
+                isinstance(self.broker, SafeBroker)
+                and self.broker._target_catalog.entries is not None
+            ):
+                raise UnsupportedLiveCapabilityError(
+                    "Configured catalog requires a BoundTargetIntent"
+                )
+            self._validate_residual_policy(intent)
+        else:
+            if not isinstance(self.broker, SafeBroker):
+                raise UnsupportedLiveCapabilityError("Bound targets require SafeBroker")
+            bound = intent
+            route = self.broker._target_catalog.prepare(bound, self.policy)
+            intent = bound.intent
+        self._validate_participation(bound is not None)
+        for target in intent.targets:
+            _require_stock_symbol(target.asset)
         if intent.lifecycle_version is not self.lifecycle_version:
             raise LiveIntentError("target lifecycle version does not match LiveEngine")
-        self._validate_residual_policy(intent)
         if intent.effective_phase is not LifecyclePhase.PRE_OPEN:
             raise LiveIntentError("opening target effective_phase must be pre_open")
         if self.policy.opening_auction is ExecutionBehavior.DISABLED:
@@ -219,7 +264,7 @@ class LiveStrategyRuntime:
         existing_id = self._idempotency.get(intent.idempotency_key)
         if existing_id is not None:
             existing = self._targets[existing_id]
-            if existing != intent:
+            if existing != intent or self._bound.get(existing_id) != bound:
                 raise LiveIntentError("idempotency key identifies a different target")
             if position_rules is not None:
                 assert policy_id is not None
@@ -240,6 +285,9 @@ class LiveStrategyRuntime:
         if position_rules is not None:
             assert policy_id is not None
             self.register_position_rule_policy(policy_id, position_rules)
+        if bound is not None:
+            self._bound[intent.intent_id] = bound
+            self._routes[intent.intent_id] = route
         self._targets[intent.intent_id] = intent
         self._idempotency[intent.idempotency_key] = intent.intent_id
         self._persist()
@@ -286,6 +334,10 @@ class LiveStrategyRuntime:
         await self._reconcile(timestamp)
         reconciled_rule_assets = await self._reconcile_rule_exits()
         await self._process_targets(timestamp, data)
+        # The completed bar can update the mark only after opening decisions.
+        record = getattr(self.broker, "_record_market_data", None)
+        if callable(record):
+            record(timestamp, data, context)
         await self._activate_untracked_positions(timestamp)
         await self._evaluate_rules(
             timestamp,
@@ -432,13 +484,62 @@ class LiveStrategyRuntime:
                     f"target {intent.intent_id!r} decision and cutoff must precede opening"
                 )
         positions = await self.broker.get_positions_async()
-        equity = await self.broker.get_account_value_async()
-        batches = [(intent, self._lower(intent, data, positions, equity)) for intent in due]
+        prices = {}
+        for asset in sorted(
+            set(positions).union(t.asset for intent in due for t in intent.targets)
+        ):
+            if asset not in data:
+                raise LiveIntentError(f"opening event has no data for {asset}")
+            prices[asset] = self._price(data[asset], "open")
+        cash = await self.broker.get_cash_async()
+        if isinstance(self.broker, SafeBroker) and self.broker.config.shadow_mode:
+            equity = cash + sum(pos.quantity * prices[a] for a, pos in positions.items())
+        else:
+            equity = await self.broker.get_account_value_async()
+        batches = [
+            (intent, self._lower(intent, prices, positions, equity, cash, opening))
+            for intent in due
+        ]
+        fills = {}
+        if isinstance(self.broker, SafeBroker):
+            if self._bound:
+                fills = {
+                    intent.intent_id: self.broker._target_catalog.opening_fills(
+                        batch, data, self.policy
+                    )
+                    for intent, batch in batches
+                }
+            children = [child for _, batch in batches for child in batch]
+            orders = {
+                c.asset: c.quantity if c.side is SpecOrderSide.BUY else -c.quantity
+                for c in children
+            }
+            try:
+                await self.broker._preflight_targets(
+                    orders,
+                    prices,
+                    positions,
+                    equity,
+                    cash,
+                    self.policy.fee_bps if self._bound else 0.0,
+                    min(intent.information_cutoff for intent in due),
+                )
+            except RiskLimitError as error:
+                for child in children:
+                    self._rejected_children[child.child_intent_id] = child
+                    self._record_rejection(child, timestamp, error)
+                raise
         if self._eligible_opening(timestamp, session) is None:
             self._expire_targets(due, timestamp, "opening expired during validation")
             raise LiveIntentError("Opening expired during validation")
+        if isinstance(self.broker, SafeBroker):
+            self.broker._record_market_data(
+                opening, {a: {"price": p} for a, p in prices.items()}, {}
+            )
         for intent, children in batches:
             if children:
+                if intent.intent_id in fills:
+                    self._opening_fills[intent.intent_id] = fills[intent.intent_id]
                 self._children.update((child.child_intent_id, child) for child in children)
                 # Persist the batch before any order can reach the venue. A missing
                 # completion record leaves the acceptance of these children unknown.
@@ -449,11 +550,7 @@ class LiveStrategyRuntime:
                 try:
                     order = await self._submit_child(child, data[child.asset])
                 except RiskLimitError as error:
-                    self._risk_rejections[child.child_intent_id] = {
-                        "child_intent_id": child.child_intent_id,
-                        "event_time": timestamp.isoformat(),
-                        "reason": redact_sensitive(str(error)),
-                    }
+                    self._record_rejection(child, timestamp, error)
                     raise
                 self._risk_rejections.pop(child.child_intent_id, None)
                 self._orders[order.order_id] = order
@@ -461,13 +558,25 @@ class LiveStrategyRuntime:
             self._processed_targets.add(intent.intent_id)
             await self._reconcile(timestamp, target_intent_id=intent.intent_id)
 
-    def _lower(
+    def _record_rejection(
+        self,
+        child: CanonicalChildOrderIntent,
+        timestamp: datetime,
+        error: RiskLimitError,
+    ) -> None:
+        self._risk_rejections[child.child_intent_id] = {
+            "child_intent_id": child.child_intent_id,
+            "event_time": timestamp.isoformat(),
+            "reason": redact_sensitive(str(error)),
+        }
+
+    def _legacy_orders(
         self,
         intent: CanonicalTargetIntent,
-        data: dict[str, dict[str, Any]],
-        positions: Mapping[str, Position],
+        prices: Mapping[str, float],
+        holdings: Mapping[str, float],
         equity: float,
-    ) -> list[CanonicalChildOrderIntent]:
+    ) -> dict[str, float]:
         cost_rate = (
             self.policy.fee_bps
             + self.policy.slippage_bps
@@ -477,10 +586,7 @@ class LiveStrategyRuntime:
         desired: dict[str, float] = {}
         raw: dict[str, float] = {}
         for target in intent.targets:
-            asset_data = data.get(target.asset)
-            if asset_data is None:
-                raise LiveIntentError(f"opening event has no data for {target.asset}")
-            price = self._price(asset_data, "open")
+            price = prices[target.asset]
             quantity = (
                 equity * (1 - intent.cash_buffer) * target.value / (price * (1 + cost_rate))
                 if target.measure is TargetMeasure.WEIGHT and target.value > 0
@@ -496,17 +602,45 @@ class LiveStrategyRuntime:
             not math.isclose(raw[asset], desired[asset], abs_tol=1e-12) for asset in raw
         ):
             raise LiveIntentError("target leaves a rounding residual under reject policy")
-        children: list[CanonicalChildOrderIntent] = []
-        for target in sorted(intent.targets, key=lambda item: item.asset):
-            current = positions.get(target.asset)
-            delta = desired[target.asset] - (current.quantity if current is not None else 0.0)
+        return {asset: qty - holdings[asset] for asset, qty in desired.items()}
+
+    def _lower(
+        self,
+        intent: CanonicalTargetIntent,
+        prices: Mapping[str, float],
+        positions: Mapping[str, Position],
+        equity: float,
+        cash: float,
+        opening: datetime,
+    ) -> list[CanonicalChildOrderIntent]:
+        holdings = {
+            t.asset: positions[t.asset].quantity if t.asset in positions else 0.0
+            for t in intent.targets
+        }
+        bound = self._bound.get(intent.intent_id)
+        if bound is None:
+            orders = self._legacy_orders(intent, prices, holdings, equity)
+        else:
+            assert isinstance(self.broker, SafeBroker)
+            orders = self.broker._target_catalog.size(
+                bound,
+                self._routes[intent.intent_id],
+                opening,
+                equity,
+                cash,
+                holdings,
+                prices,
+                self.policy,
+            )
+        children = []
+        for asset, delta in orders.items():
             if math.isclose(delta, 0.0, abs_tol=1e-12):
                 continue
             child = CanonicalChildOrderIntent(
-                child_intent_id=f"{intent.intent_id}:{target.asset}",
+                child_intent_id=f"{intent.intent_id}:{asset}",
                 target_intent_id=intent.intent_id,
-                idempotency_key=f"{intent.idempotency_key}:{target.asset}",
-                asset=target.asset,
+                idempotency_key=f"{intent.idempotency_key}:{asset}",
+                asset=asset,
                 side=SpecOrderSide.BUY if delta > 0 else SpecOrderSide.SELL,
                 quantity=abs(delta),
                 order_type=SpecOrderType.MARKET,
@@ -533,7 +667,7 @@ class LiveStrategyRuntime:
             )
         price = self._price(asset_data, "open")
         record = getattr(self.broker, "record_market_snapshot", None)
-        if callable(record):
+        if callable(record) and not isinstance(self.broker, SafeBroker):
             record(child.asset, price)
         return await self.broker.submit_order_async(
             child.asset,
@@ -561,12 +695,12 @@ class LiveStrategyRuntime:
             remaining = child.remaining_after_fill(min(filled, child.quantity))
             if order.status is OrderStatus.REJECTED:
                 outcome = IntentOutcome.REJECTED
-            elif order.status is OrderStatus.CANCELLED:
-                outcome = IntentOutcome.CANCELLED
             elif remaining == 0:
                 outcome = IntentOutcome.FULL
             elif filled > 0:
                 outcome = IntentOutcome.PARTIAL
+            elif order.status is OrderStatus.CANCELLED:
+                outcome = IntentOutcome.CANCELLED
             else:
                 outcome = IntentOutcome.PENDING
             intent = self._targets[child.target_intent_id]
@@ -1029,7 +1163,9 @@ class LiveStrategyRuntime:
             "schema_version": 1,
             "source": "live",
             "targets": [target.to_dict() for target in self.targets],
-            "children": [child.to_dict() for child in self.children],
+            "children": [
+                child.to_dict() for child in (self._rejected_children | self._children).values()
+            ],
             "orders": orders,
             "reconciliations": [
                 {
@@ -1050,6 +1186,21 @@ class LiveStrategyRuntime:
     def to_state(self) -> dict[str, Any]:
         return {
             "schema_version": PORTABLE_STRATEGY_STATE_SCHEMA_VERSION,
+            **(
+                {
+                    "bound_targets": {
+                        key: {
+                            "target": bound.to_dict(),
+                            "route": self._routes[key],
+                            "policy": self.policy.to_dict(),
+                            "opening_fills": self._opening_fills.get(key, {}),
+                        }
+                        for key, bound in self._bound.items()
+                    }
+                }
+                if self._bound
+                else {}
+            ),
             "targets": [intent.to_dict() for intent in self.targets],
             "children": [child.to_dict() for child in self.children],
             "order_by_child": dict(self._order_by_child),
@@ -1080,6 +1231,19 @@ class LiveStrategyRuntime:
                 for asset, position in getattr(self.broker, "positions", {}).items()
             },
         )
+        if isinstance(self.broker, SafeBroker):
+            self._bound = self.broker._target_catalog.restore(state)
+            if any(
+                row.get("policy") != self.policy.to_dict()
+                for row in state.get("bound_targets", {}).values()
+            ):
+                raise LiveIntentError("Opening execution policy changed across restart")
+            self._opening_fills = {
+                key: row["opening_fills"] for key, row in state.get("bound_targets", {}).items()
+            }
+            self._routes = {
+                key: row["route"] for key, row in state.get("bound_targets", {}).items()
+            }
         for raw in state.get("targets", ()):
             intent = CanonicalTargetIntent.from_mapping(raw)
             self._targets[intent.intent_id] = intent
@@ -1091,8 +1255,13 @@ class LiveStrategyRuntime:
         self._processed_targets = set(state.get("processed_targets", ()))
         self._require_completed_batches()
         for intent in self._targets.values():
-            if intent.intent_id not in self._processed_targets:
+            if intent.intent_id in self._processed_targets:
+                continue
+            self._validate_participation(intent.intent_id in self._bound)
+            if intent.intent_id not in self._bound:
                 self._validate_residual_policy(intent)
+                for target in intent.targets:
+                    _require_stock_symbol(target.asset)
         self._reconciliations = [
             IntentReconciliation.from_mapping(raw) for raw in state.get("reconciliations", ())
         ]

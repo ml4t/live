@@ -572,7 +572,9 @@ async def test_restart_never_replays_an_interrupted_opening_batch(tmp_path, lost
     quotes = {"A": data["SPY"], "B": data["SPY"]}
 
     async def run():
-        safe = SafeBroker(raw, risk_config(tmp_path, shadow_mode=False, max_order_shares=10))
+        safe = SafeBroker(
+            raw, risk_config(tmp_path, shadow_mode=False, max_order_shares=20 if lost_ack else 10)
+        )
         engine = LiveEngine(
             InitialTargetStrategy(intent),
             safe,
@@ -586,6 +588,12 @@ async def test_restart_never_replays_an_interrupted_opening_batch(tmp_path, lost
 
     with pytest.raises(TimeoutError if lost_ack else RiskLimitError):
         await run()
+    if not lost_ack:
+        assert raw.submit_calls == 0 and not raw.pending_orders
+        with pytest.raises(RiskLimitError):
+            await run()
+        assert raw.submit_calls == 0
+        return
     assert [(o.asset, o.quantity) for o in raw.pending_orders] == [("A", 5)]
     with pytest.raises(LiveIntentError, match="reconcile"):
         await run()
@@ -1306,3 +1314,44 @@ def test_runtime_rounding_exit_reason_and_naive_time_normalization() -> None:
     assert LiveStrategyRuntime._exit_reason("time_exit:rule") == "time_exit"
     assert LiveStrategyRuntime._exit_reason("signal") == "signal"
     assert LiveStrategyRuntime._as_utc(datetime(2026, 8, 9)).tzinfo is UTC
+
+
+@pytest.mark.parametrize("fault", ["cancelled", "missing", "decreasing"])
+async def test_partial_exit_cannot_silently_disappear_or_lose_fills_on_restart(
+    tmp_path, opening_clock, fault
+):
+    raw = PartialReductionBroker()
+    config = risk_config(tmp_path, shadow_mode=False)
+    intent = target_intent(position_rule_policy_id="half-exit")
+
+    def engine(*days):
+        return LiveEngine(
+            InitialTargetStrategy(intent, HalfExitRule()),
+            SafeBroker(raw, config),
+            RuntimeFeed([bar(day) for day in days]),
+            execution_policy=default_live_execution_policy(
+                opening_auction=ExecutionBehavior.CLIENT
+            ),
+        )
+
+    first = engine(10, 11)
+    await first.connect()
+    await first.run()
+    assert len(raw.pending_orders) == 1
+    pending = raw.pending_orders[0]
+    if fault == "cancelled":
+        pending.status = OrderStatus.CANCELLED
+        raw._pending_orders.clear()
+        with pytest.raises(ReducingRiskExecutionError, match="ended"):
+            await first.strategy_runtime.process_market_event(*bar(12))
+        assert raw.submit_calls == 2
+        return
+    if fault == "missing":
+        raw._pending_orders.clear()
+    else:
+        pending.filled_quantity = 50
+    second = engine(12)
+    await second.connect()
+    with pytest.raises(ReducingRiskExecutionError, match="unavailable|ended|invalid cumulative"):
+        await second.run()
+    assert raw.submit_calls == 2
